@@ -19,11 +19,19 @@ export function chdir(path: string): void {
 }
 
 export function assert(cond: unknown, msg?: string): asserts cond {
-  nodeAssert.ok(cond, msg);
+  if (msg !== undefined) {
+    nodeAssert.ok(cond, msg);
+  } else {
+    nodeAssert.ok(cond);
+  }
 }
 
 export function assertEquals<T>(actual: T, expected: T, msg?: string): void {
-  nodeAssert.deepStrictEqual(actual, expected, msg);
+  if (msg !== undefined) {
+    nodeAssert.deepStrictEqual(actual, expected, msg);
+  } else {
+    nodeAssert.deepStrictEqual(actual, expected);
+  }
 }
 
 // deno-lint-ignore no-explicit-any

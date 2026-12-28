@@ -1,7 +1,7 @@
 import {
+  basename,
   dirname,
   isAbsolute,
-  join,
   parse,
   resolve,
   SEPARATOR,
@@ -1071,8 +1071,89 @@ export async function copy(
   options?: { overwrite?: boolean },
 ): Promise<void> {
   const overwrite = options?.overwrite ?? false;
-  const srcInfo = await stat(src);
-  await copyRecursive(src, dest, srcInfo, overwrite);
+  const srcTarget = resolvePathPreservingTrailingSep(src);
+  let destTarget = resolvePathPreservingTrailingSep(dest);
+  const srcInfo = await stat(srcTarget);
+  if (destTarget.length === 0) {
+    throw createNotFoundError(
+      `ENOENT: no such file or directory, copy '${src}' -> ''`,
+    );
+  }
+  let destInfo: FileInfo | undefined;
+  if (endsWithPlatformSep(destTarget)) {
+    const stripped = stripTrailingPlatformSeps(destTarget);
+    if (!srcInfo.isDirectory()) {
+      const info = await lstatOrUndefined(stripped ?? destTarget);
+      if (info?.isDirectory()) {
+        if (!overwrite) {
+          throw new Error(`'${dest}' already exists.`);
+        }
+        throw new Error(
+          `Cannot overwrite directory '${dest}' with file '${src}'.`,
+        );
+      }
+      throw createNotDirError(
+        `ENOTDIR: not a directory, copy '${src}' -> '${dest}'`,
+      );
+    }
+    if (stripped !== undefined) {
+      const strippedInfo = await lstatOrUndefined(stripped);
+      if (strippedInfo != null) {
+        if (!strippedInfo.isDirectory() && !strippedInfo.isSymbolicLink()) {
+          throw createNotDirError(
+            `ENOTDIR: not a directory, copy '${src}' -> '${dest}'`,
+          );
+        }
+        if (strippedInfo.isSymbolicLink()) {
+          destTarget = stripped;
+        }
+        destInfo = strippedInfo;
+      }
+    } else {
+      destInfo = await lstatOrUndefined(destTarget);
+    }
+  } else {
+    destInfo = await lstatOrUndefined(destTarget);
+  }
+
+  if (!srcInfo.isDirectory()) {
+    await copySingleFile(
+      src,
+      dest,
+      srcTarget,
+      destTarget,
+      srcInfo,
+      destInfo,
+      overwrite,
+    );
+    return;
+  }
+
+  const srcReal = await canonicalPath(srcTarget);
+  await validateDirCopyTarget(
+    src,
+    dest,
+    srcTarget,
+    srcReal,
+    srcInfo,
+    destTarget,
+    destInfo,
+  );
+  const limiter = new ConcurrencyLimiter(FS_CONCURRENCY);
+  const state: CopyState = {
+    overwrite,
+    limiter,
+    realPathCache: new Map([[srcTarget, Promise.resolve(srcReal)]]),
+    statCache: new Map([[srcTarget, Promise.resolve(srcInfo)]]),
+    destRootReal: undefined,
+    destRootInfo: undefined,
+    hasError: false,
+    firstError: undefined,
+  };
+  await copyDirRoot(srcTarget, destTarget, dest, destInfo, state);
+  if (state.hasError) {
+    throw state.firstError;
+  }
 }
 
 export function copySync(
@@ -1081,78 +1162,1175 @@ export function copySync(
   options?: { overwrite?: boolean },
 ): void {
   const overwrite = options?.overwrite ?? false;
-  const srcInfo = statSync(src);
-  copyRecursiveSync(src, dest, srcInfo, overwrite);
+  const srcTarget = resolvePathPreservingTrailingSep(src);
+  let destTarget = resolvePathPreservingTrailingSep(dest);
+  const srcInfo = statSync(srcTarget);
+  if (destTarget.length === 0) {
+    throw createNotFoundError(
+      `ENOENT: no such file or directory, copy '${src}' -> ''`,
+    );
+  }
+  let destInfo: FileInfo | undefined;
+  if (endsWithPlatformSep(destTarget)) {
+    const stripped = stripTrailingPlatformSeps(destTarget);
+    if (!srcInfo.isDirectory()) {
+      const info = lstatSyncOrUndefined(stripped ?? destTarget);
+      if (info?.isDirectory()) {
+        if (!overwrite) {
+          throw new Error(`'${dest}' already exists.`);
+        }
+        throw new Error(
+          `Cannot overwrite directory '${dest}' with file '${src}'.`,
+        );
+      }
+      throw createNotDirError(
+        `ENOTDIR: not a directory, copy '${src}' -> '${dest}'`,
+      );
+    }
+    if (stripped !== undefined) {
+      const strippedInfo = lstatSyncOrUndefined(stripped);
+      if (strippedInfo != null) {
+        if (!strippedInfo.isDirectory() && !strippedInfo.isSymbolicLink()) {
+          throw createNotDirError(
+            `ENOTDIR: not a directory, copy '${src}' -> '${dest}'`,
+          );
+        }
+        if (strippedInfo.isSymbolicLink()) {
+          destTarget = stripped;
+        }
+        destInfo = strippedInfo;
+      }
+    } else {
+      destInfo = lstatSyncOrUndefined(destTarget);
+    }
+  } else {
+    destInfo = lstatSyncOrUndefined(destTarget);
+  }
+
+  if (!srcInfo.isDirectory()) {
+    copySingleFileSync(
+      src,
+      dest,
+      srcTarget,
+      destTarget,
+      srcInfo,
+      destInfo,
+      overwrite,
+    );
+    return;
+  }
+
+  const srcReal = canonicalPathSync(srcTarget);
+  validateDirCopyTargetSync(
+    src,
+    dest,
+    srcTarget,
+    srcReal,
+    srcInfo,
+    destTarget,
+    destInfo,
+  );
+  const realPathCache = new Map<string, string>([[srcTarget, srcReal]]);
+  const statCache = new Map<string, FileInfo | undefined>([
+    [srcTarget, srcInfo],
+  ]);
+  copyDirRootSync(
+    srcTarget,
+    destTarget,
+    dest,
+    destInfo,
+    overwrite,
+    realPathCache,
+    statCache,
+  );
 }
 
-async function copyRecursive(
-  src: string,
-  dest: string,
+interface CopyState {
+  readonly overwrite: boolean;
+  readonly limiter: ConcurrencyLimiter;
+  readonly realPathCache: Map<string, Promise<string>>;
+  readonly statCache: Map<string, Promise<FileInfo | undefined>>;
+  destRootReal: string | undefined;
+  destRootInfo: FileInfo | undefined;
+  hasError: boolean;
+  firstError: unknown;
+}
+
+interface CopySyncContext {
+  readonly overwrite: boolean;
+  readonly destRootReal: string;
+  readonly destRootInfo: FileInfo;
+  readonly realPathCache: Map<string, string>;
+  readonly statCache: Map<string, FileInfo | undefined>;
+}
+
+interface EffectiveDest {
+  readonly effectivePath: string;
+  readonly collapsedPath: string;
+}
+
+class ConcurrencyLimiter {
+  #active = 0;
+  readonly #limit: number;
+  readonly #queue: (() => void)[] = [];
+
+  constructor(limit: number) {
+    this.#limit = Math.max(1, limit);
+  }
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.#active >= this.#limit) {
+      await new Promise<void>((resolve) => {
+        this.#queue.push(resolve);
+      });
+    } else {
+      this.#active++;
+    }
+    try {
+      return await fn();
+    } finally {
+      // hand off the active slot directly so waiters cannot be bypassed
+      const next = this.#queue.shift();
+      if (next !== undefined) next();
+      else this.#active--;
+    }
+  }
+}
+
+async function copySingleFile(
+  displaySrc: string,
+  displayDest: string,
+  srcTarget: string,
+  destTarget: string,
   srcInfo: FileInfo,
+  destInfo: FileInfo | undefined,
   overwrite: boolean,
 ): Promise<void> {
-  let destInfo = await lstatOrUndefined(dest);
+  let copySrc = srcTarget;
+  if (destInfo != null) {
+    if (destInfo.isSymbolicLink()) {
+      await assertNotSameEntry(displaySrc, srcTarget, destTarget, destInfo);
+      if (!overwrite) {
+        throw new Error(`'${displayDest}' already exists.`);
+      }
+      // resolve before unlinking dest so src accessed through destLink stays reachable
+      copySrc = await canonicalPath(srcTarget);
+      // replace the symlink itself rather than overwriting its target
+      await remove(destTarget);
+    } else {
+      if (isSameFile(srcInfo, destInfo)) {
+        throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+      }
+      if (
+        srcInfo.ino === 0 &&
+        pathsEqual(
+          await canonicalPath(srcTarget),
+          await canonicalPath(destTarget),
+        )
+      ) {
+        throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+      }
+      if (!overwrite) {
+        throw new Error(`'${displayDest}' already exists.`);
+      }
+      if (destInfo.isDirectory()) {
+        throw new Error(
+          `Cannot overwrite directory '${displayDest}' with file '${displaySrc}'.`,
+        );
+      }
+    }
+  }
+  await copyFileAtomic(copySrc, destTarget, displayDest, overwrite);
+}
+
+function copySingleFileSync(
+  displaySrc: string,
+  displayDest: string,
+  srcTarget: string,
+  destTarget: string,
+  srcInfo: FileInfo,
+  destInfo: FileInfo | undefined,
+  overwrite: boolean,
+): void {
+  let copySrc = srcTarget;
+  if (destInfo != null) {
+    if (destInfo.isSymbolicLink()) {
+      assertNotSameEntrySync(displaySrc, srcTarget, destTarget, destInfo);
+      if (!overwrite) {
+        throw new Error(`'${displayDest}' already exists.`);
+      }
+      // resolve before unlinking dest so src accessed through destLink stays reachable
+      copySrc = canonicalPathSync(srcTarget);
+      // replace the symlink itself rather than overwriting its target
+      removeSync(destTarget);
+    } else {
+      if (isSameFile(srcInfo, destInfo)) {
+        throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+      }
+      if (
+        srcInfo.ino === 0 &&
+        pathsEqual(canonicalPathSync(srcTarget), canonicalPathSync(destTarget))
+      ) {
+        throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+      }
+      if (!overwrite) {
+        throw new Error(`'${displayDest}' already exists.`);
+      }
+      if (destInfo.isDirectory()) {
+        throw new Error(
+          `Cannot overwrite directory '${displayDest}' with file '${displaySrc}'.`,
+        );
+      }
+    }
+  }
+  copyFileAtomicSync(copySrc, destTarget, displayDest, overwrite);
+}
+
+async function validateDirCopyTarget(
+  displaySrc: string,
+  displayDest: string,
+  srcTarget: string,
+  srcReal: string,
+  srcInfo: FileInfo,
+  destTarget: string,
+  destInfo: FileInfo | undefined,
+): Promise<void> {
+  if (destInfo != null) {
+    if (destInfo.isSymbolicLink()) {
+      await assertNotSameEntry(displaySrc, srcTarget, destTarget, destInfo);
+      if (
+        srcInfo.ino !== 0 &&
+        isSameFileOrUndefined(srcInfo, await statTargetOrUndefined(destTarget))
+      ) {
+        throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+      }
+      const destReal = await canonicalPathOrUndefined(destTarget);
+      if (destReal !== undefined) {
+        if (await isSamePathWithIno(destReal, srcReal, srcInfo)) {
+          throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+        }
+        if (await isSubpathWithIno(destReal, srcReal, srcInfo)) {
+          throw new Error(
+            `Cannot copy directory '${displaySrc}' into a subdirectory of itself '${displayDest}'.`,
+          );
+        }
+      }
+      const parentReal = await canonicalPath(dirname(destTarget));
+      if (
+        (await isSamePathWithIno(parentReal, srcReal, srcInfo)) ||
+        (await isSubpathWithIno(parentReal, srcReal, srcInfo))
+      ) {
+        throw new Error(
+          `Cannot copy directory '${displaySrc}' into a subdirectory of itself '${displayDest}'.`,
+        );
+      }
+      return;
+    }
+    if (isSameFile(srcInfo, destInfo)) {
+      throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+    }
+    const destReal = await canonicalPath(destTarget);
+    if (await isSamePathWithIno(destReal, srcReal, srcInfo)) {
+      throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+    }
+    if (await isSubpathWithIno(destReal, srcReal, srcInfo)) {
+      throw new Error(
+        `Cannot copy directory '${displaySrc}' into a subdirectory of itself '${displayDest}'.`,
+      );
+    }
+    return;
+  }
+  const effective = await resolveEffectiveDest(destTarget);
+  if (effective !== undefined) {
+    const { effectivePath, collapsedPath } = effective;
+    if (await isSamePathWithIno(effectivePath, srcReal, srcInfo)) {
+      throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+    }
+    if (await isSubpathWithIno(effectivePath, srcReal, srcInfo)) {
+      throw new Error(
+        `Cannot copy directory '${displaySrc}' into a subdirectory of itself '${displayDest}'.`,
+      );
+    }
+    if (collapsedPath !== effectivePath) {
+      const collapsedParent = dirname(collapsedPath);
+      if (collapsedParent !== collapsedPath) {
+        const collapsedParentReal =
+          (await canonicalPathOrUndefined(collapsedParent)) ?? collapsedParent;
+        if (
+          (await isSamePathWithIno(collapsedParentReal, srcReal, srcInfo)) ||
+          (await isSubpathWithIno(collapsedParentReal, srcReal, srcInfo))
+        ) {
+          throw new Error(
+            `Cannot copy directory '${displaySrc}' into a subdirectory of itself '${displayDest}'.`,
+          );
+        }
+      }
+    }
+  }
+}
+
+function validateDirCopyTargetSync(
+  displaySrc: string,
+  displayDest: string,
+  srcTarget: string,
+  srcReal: string,
+  srcInfo: FileInfo,
+  destTarget: string,
+  destInfo: FileInfo | undefined,
+): void {
+  if (destInfo != null) {
+    if (destInfo.isSymbolicLink()) {
+      assertNotSameEntrySync(displaySrc, srcTarget, destTarget, destInfo);
+      if (
+        srcInfo.ino !== 0 &&
+        isSameFileOrUndefined(srcInfo, statTargetSyncOrUndefined(destTarget))
+      ) {
+        throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+      }
+      const destReal = canonicalPathSyncOrUndefined(destTarget);
+      if (destReal !== undefined) {
+        if (isSamePathWithInoSync(destReal, srcReal, srcInfo)) {
+          throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+        }
+        if (isSubpathWithInoSync(destReal, srcReal, srcInfo)) {
+          throw new Error(
+            `Cannot copy directory '${displaySrc}' into a subdirectory of itself '${displayDest}'.`,
+          );
+        }
+      }
+      const parentReal = canonicalPathSync(dirname(destTarget));
+      if (
+        isSamePathWithInoSync(parentReal, srcReal, srcInfo) ||
+        isSubpathWithInoSync(parentReal, srcReal, srcInfo)
+      ) {
+        throw new Error(
+          `Cannot copy directory '${displaySrc}' into a subdirectory of itself '${displayDest}'.`,
+        );
+      }
+      return;
+    }
+    if (isSameFile(srcInfo, destInfo)) {
+      throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+    }
+    const destReal = canonicalPathSync(destTarget);
+    if (isSamePathWithInoSync(destReal, srcReal, srcInfo)) {
+      throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+    }
+    if (isSubpathWithInoSync(destReal, srcReal, srcInfo)) {
+      throw new Error(
+        `Cannot copy directory '${displaySrc}' into a subdirectory of itself '${displayDest}'.`,
+      );
+    }
+    return;
+  }
+  const effective = resolveEffectiveDestSync(destTarget);
+  if (effective !== undefined) {
+    const { effectivePath, collapsedPath } = effective;
+    if (isSamePathWithInoSync(effectivePath, srcReal, srcInfo)) {
+      throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+    }
+    if (isSubpathWithInoSync(effectivePath, srcReal, srcInfo)) {
+      throw new Error(
+        `Cannot copy directory '${displaySrc}' into a subdirectory of itself '${displayDest}'.`,
+      );
+    }
+    if (collapsedPath !== effectivePath) {
+      const collapsedParent = dirname(collapsedPath);
+      if (collapsedParent !== collapsedPath) {
+        const collapsedParentReal =
+          canonicalPathSyncOrUndefined(collapsedParent) ?? collapsedParent;
+        if (
+          isSamePathWithInoSync(collapsedParentReal, srcReal, srcInfo) ||
+          isSubpathWithInoSync(collapsedParentReal, srcReal, srcInfo)
+        ) {
+          throw new Error(
+            `Cannot copy directory '${displaySrc}' into a subdirectory of itself '${displayDest}'.`,
+          );
+        }
+      }
+    }
+  }
+}
+
+async function copyDirRoot(
+  src: string,
+  dest: string,
+  displayDest: string,
+  destInfo: FileInfo | undefined,
+  state: CopyState,
+): Promise<void> {
+  if (destInfo != null && !state.overwrite) {
+    throw new Error(`'${displayDest}' already exists.`);
+  }
+  let createdNewDir = false;
+  if (destInfo != null && !destInfo.isDirectory()) {
+    await remove(dest);
+    destInfo = undefined;
+  }
+  if (destInfo == null) {
+    await mkdirFn(dest, { recursive: true });
+    createdNewDir = true;
+  }
+  const [destRootReal, destRootInfo] = await Promise.all([
+    canonicalPath(dest),
+    stat(dest),
+  ]);
+  state.destRootReal = destRootReal;
+  state.destRootInfo = destRootInfo;
+  await copyDirChildren(src, dest, createdNewDir, [src], state);
+}
+
+function copyDirRootSync(
+  src: string,
+  dest: string,
+  displayDest: string,
+  destInfo: FileInfo | undefined,
+  overwrite: boolean,
+  realPathCache: Map<string, string>,
+  statCache: Map<string, FileInfo | undefined>,
+): void {
   if (destInfo != null && !overwrite) {
+    throw new Error(`'${displayDest}' already exists.`);
+  }
+  let createdNewDir = false;
+  if (destInfo != null && !destInfo.isDirectory()) {
+    removeSync(dest);
+    destInfo = undefined;
+  }
+  if (destInfo == null) {
+    mkdirSyncFn(dest, { recursive: true });
+    createdNewDir = true;
+  }
+  const ctx: CopySyncContext = {
+    overwrite,
+    destRootReal: canonicalPathSync(dest),
+    destRootInfo: statSync(dest),
+    realPathCache,
+    statCache,
+  };
+  copyDirChildrenSync(src, dest, createdNewDir, [src], ctx);
+}
+
+async function copyDirChildren(
+  src: string,
+  dest: string,
+  destIsNew: boolean,
+  ancestors: readonly string[],
+  state: CopyState,
+): Promise<void> {
+  const entries = await state.limiter.run(() =>
+    state.hasError ? Promise.resolve(undefined) : readDirEntries(src)
+  );
+  if (entries === undefined || entries.length === 0 || state.hasError) return;
+  const srcPrefix = resolvedDirPrefix(src);
+  const destPrefix = resolvedDirPrefix(dest);
+  const tasks: Promise<void>[] = new Array(entries.length);
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    tasks[i] = copyDirChild(
+      entry,
+      srcPrefix + entry.name,
+      destPrefix + entry.name,
+      destIsNew,
+      ancestors,
+      state,
+    );
+  }
+  await Promise.all(tasks);
+}
+
+async function copyEntry(
+  src: string,
+  dest: string,
+  isDir: boolean,
+  knownSrcInfo: FileInfo | undefined,
+  destIsNew: boolean,
+  ancestors: readonly string[],
+  state: CopyState,
+): Promise<void> {
+  if (state.hasError) return;
+  let destInfo = destIsNew
+    ? undefined
+    : await state.limiter.run(() =>
+      state.hasError ? Promise.resolve(undefined) : lstatOrUndefined(dest)
+    );
+  if (state.hasError) return;
+  if (destInfo != null && !state.overwrite) {
     throw new Error(`'${dest}' already exists.`);
   }
 
-  if (srcInfo.isDirectory()) {
+  if (isDir) {
+    let copySrc = src;
+    let createdNewDir = destIsNew;
     if (destInfo != null && !destInfo.isDirectory()) {
-      await remove(dest);
+      if (destInfo.isSymbolicLink() && knownSrcInfo !== undefined) {
+        copySrc = await getCachedRealPath(src, state);
+        if (state.hasError) return;
+      }
+      await state.limiter.run(() =>
+        state.hasError ? Promise.resolve() : remove(dest)
+      );
+      if (state.hasError) return;
       destInfo = undefined;
     }
     if (destInfo == null) {
-      await mkdirFn(dest, { recursive: true });
-    }
-    for (const name of await readDirNames(src)) {
-      const srcChild = join(src, name);
-      const destChild = join(dest, name);
-      const childInfo = await stat(srcChild);
-      await copyRecursive(srcChild, destChild, childInfo, overwrite);
-    }
-  } else {
-    if (destInfo != null && destInfo.isDirectory()) {
-      throw new Error(
-        `Cannot overwrite directory '${dest}' with file '${src}'.`,
+      await state.limiter.run(() =>
+        state.hasError ? Promise.resolve() : mkdirFn(dest, { recursive: true })
       );
+      if (state.hasError) return;
+      createdNewDir = true;
     }
-    await copyFileFn(src, dest);
+    await copyDirChildren(copySrc, dest, createdNewDir, ancestors, state);
+  } else {
+    let copySrc = src;
+    if (destInfo != null) {
+      if (destInfo.isDirectory()) {
+        throw new Error(
+          `Cannot overwrite directory '${dest}' with file '${src}'.`,
+        );
+      }
+      if (destInfo.isSymbolicLink()) {
+        if (knownSrcInfo !== undefined) {
+          copySrc = await getCachedRealPath(src, state);
+          if (state.hasError) return;
+        }
+        await state.limiter.run(() =>
+          state.hasError ? Promise.resolve() : remove(dest)
+        );
+        if (state.hasError) return;
+      } else {
+        const srcInfo = knownSrcInfo ??
+          await state.limiter.run(() =>
+            state.hasError ? Promise.resolve(undefined) : stat(src)
+          );
+        if (srcInfo === undefined || state.hasError) return;
+        if (isSameFile(srcInfo, destInfo)) {
+          throw new Error(`Cannot copy '${src}' to itself.`);
+        }
+        if (srcInfo.ino === 0) {
+          const [srcReal, destReal] = await Promise.all([
+            getCachedRealPath(src, state),
+            getCachedRealPath(dest, state),
+          ]);
+          if (state.hasError) return;
+          if (pathsEqual(srcReal, destReal)) {
+            throw new Error(`Cannot copy '${src}' to itself.`);
+          }
+        }
+      }
+    }
+    await state.limiter.run(() =>
+      state.hasError
+        ? Promise.resolve()
+        : copyFileAtomic(copySrc, dest, dest, state.overwrite)
+    );
   }
 }
 
-function copyRecursiveSync(
+async function copyDirChild(
+  entry: DirEntryInfo,
+  srcChild: string,
+  destChild: string,
+  destIsNew: boolean,
+  ancestors: readonly string[],
+  state: CopyState,
+): Promise<void> {
+  if (state.hasError) return;
+  try {
+    let isDir: boolean;
+    let knownSrcInfo: FileInfo | undefined;
+    let nextAncestors = ancestors;
+    if (entry.isFile()) {
+      isDir = false;
+    } else if (entry.isDirectory()) {
+      isDir = true;
+      nextAncestors = [...ancestors, srcChild];
+    } else {
+      const childInfo = await state.limiter.run(() =>
+        state.hasError ? Promise.resolve(undefined) : stat(srcChild)
+      );
+      if (childInfo === undefined || state.hasError) return;
+      state.statCache.set(srcChild, Promise.resolve(childInfo));
+      knownSrcInfo = childInfo;
+      isDir = childInfo.isDirectory();
+      if (isDir) {
+        await assertNoSymlinkCycle(srcChild, childInfo, ancestors, state);
+        if (state.hasError) return;
+        nextAncestors = [...ancestors, srcChild];
+      }
+    }
+    await copyEntry(
+      srcChild,
+      destChild,
+      isDir,
+      knownSrcInfo,
+      destIsNew,
+      nextAncestors,
+      state,
+    );
+  } catch (err) {
+    if (!state.hasError) {
+      state.hasError = true;
+      state.firstError = err;
+    }
+  }
+}
+
+function copyDirChildrenSync(
   src: string,
   dest: string,
-  srcInfo: FileInfo,
-  overwrite: boolean,
+  destIsNew: boolean,
+  ancestors: readonly string[],
+  ctx: CopySyncContext,
 ): void {
-  let destInfo = lstatSyncOrUndefined(dest);
-  if (destInfo != null && !overwrite) {
+  const entries = readDirEntriesSync(src);
+  const srcPrefix = resolvedDirPrefix(src);
+  const destPrefix = resolvedDirPrefix(dest);
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const srcChild = srcPrefix + entry.name;
+    const destChild = destPrefix + entry.name;
+    let childIsDir: boolean;
+    let knownSrcInfo: FileInfo | undefined;
+    let nextAncestors = ancestors;
+    if (entry.isFile()) {
+      childIsDir = false;
+    } else if (entry.isDirectory()) {
+      childIsDir = true;
+      nextAncestors = [...ancestors, srcChild];
+    } else {
+      const childInfo = statSync(srcChild);
+      ctx.statCache.set(srcChild, childInfo);
+      knownSrcInfo = childInfo;
+      childIsDir = childInfo.isDirectory();
+      if (childIsDir) {
+        assertNoSymlinkCycleSync(srcChild, childInfo, ancestors, ctx);
+        nextAncestors = [...ancestors, srcChild];
+      }
+    }
+    copyEntrySync(
+      srcChild,
+      destChild,
+      childIsDir,
+      knownSrcInfo,
+      destIsNew,
+      nextAncestors,
+      ctx,
+    );
+  }
+}
+
+function copyEntrySync(
+  src: string,
+  dest: string,
+  isDir: boolean,
+  knownSrcInfo: FileInfo | undefined,
+  destIsNew: boolean,
+  ancestors: readonly string[],
+  ctx: CopySyncContext,
+): void {
+  let destInfo = destIsNew ? undefined : lstatSyncOrUndefined(dest);
+  if (destInfo != null && !ctx.overwrite) {
     throw new Error(`'${dest}' already exists.`);
   }
 
-  if (srcInfo.isDirectory()) {
+  if (isDir) {
+    let copySrc = src;
+    let createdNewDir = destIsNew;
     if (destInfo != null && !destInfo.isDirectory()) {
+      if (destInfo.isSymbolicLink() && knownSrcInfo !== undefined) {
+        copySrc = getCachedRealPathSync(src, ctx.realPathCache);
+      }
       removeSync(dest);
       destInfo = undefined;
     }
     if (destInfo == null) {
       mkdirSyncFn(dest, { recursive: true });
+      createdNewDir = true;
     }
-    for (const name of readDirNamesSync(src)) {
-      const srcChild = join(src, name);
-      const destChild = join(dest, name);
-      const childInfo = statSync(srcChild);
-      copyRecursiveSync(srcChild, destChild, childInfo, overwrite);
-    }
+    copyDirChildrenSync(copySrc, dest, createdNewDir, ancestors, ctx);
   } else {
-    if (destInfo != null && destInfo.isDirectory()) {
-      throw new Error(
-        `Cannot overwrite directory '${dest}' with file '${src}'.`,
-      );
+    let copySrc = src;
+    if (destInfo != null) {
+      if (destInfo.isDirectory()) {
+        throw new Error(
+          `Cannot overwrite directory '${dest}' with file '${src}'.`,
+        );
+      }
+      if (destInfo.isSymbolicLink()) {
+        if (knownSrcInfo !== undefined) {
+          copySrc = getCachedRealPathSync(src, ctx.realPathCache);
+        }
+        removeSync(dest);
+      } else {
+        const srcInfo = knownSrcInfo ?? statSync(src);
+        if (isSameFile(srcInfo, destInfo)) {
+          throw new Error(`Cannot copy '${src}' to itself.`);
+        }
+        if (
+          srcInfo.ino === 0 &&
+          pathsEqual(
+            getCachedRealPathSync(src, ctx.realPathCache),
+            getCachedRealPathSync(dest, ctx.realPathCache),
+          )
+        ) {
+          throw new Error(`Cannot copy '${src}' to itself.`);
+        }
+      }
     }
-    copyFileSyncFn(src, dest);
+    copyFileAtomicSync(copySrc, dest, dest, ctx.overwrite);
   }
+}
+
+async function assertNotSameEntry(
+  displaySrc: string,
+  srcTarget: string,
+  destTarget: string,
+  destInfo: FileInfo,
+): Promise<void> {
+  if (pathsEqual(srcTarget, destTarget)) {
+    throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+  }
+  const srcLstat = await lstatOrUndefined(srcTarget);
+  if (srcLstat != null) {
+    if (isSameFile(srcLstat, destInfo)) {
+      throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+    }
+    if (srcLstat.ino === 0 && destInfo.ino === 0) {
+      const [srcParentReal, destParentReal] = await Promise.all([
+        canonicalPath(dirname(srcTarget)),
+        canonicalPath(dirname(destTarget)),
+      ]);
+      if (
+        pathsEqual(srcParentReal, destParentReal) &&
+        pathsEqual(basename(srcTarget), basename(destTarget))
+      ) {
+        throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+      }
+    }
+  }
+}
+
+function assertNotSameEntrySync(
+  displaySrc: string,
+  srcTarget: string,
+  destTarget: string,
+  destInfo: FileInfo,
+): void {
+  if (pathsEqual(srcTarget, destTarget)) {
+    throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+  }
+  const srcLstat = lstatSyncOrUndefined(srcTarget);
+  if (srcLstat != null) {
+    if (isSameFile(srcLstat, destInfo)) {
+      throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+    }
+    if (srcLstat.ino === 0 && destInfo.ino === 0) {
+      if (
+        pathsEqual(
+          canonicalPathSync(dirname(srcTarget)),
+          canonicalPathSync(dirname(destTarget)),
+        ) &&
+        pathsEqual(basename(srcTarget), basename(destTarget))
+      ) {
+        throw new Error(`Cannot copy '${displaySrc}' to itself.`);
+      }
+    }
+  }
+}
+
+async function copyFileAtomic(
+  src: string,
+  dest: string,
+  displayDest: string,
+  overwrite: boolean,
+): Promise<void> {
+  const fsp = getNodeFsPromises();
+  if (overwrite) {
+    await fsp.copyFile(src, dest);
+    return;
+  }
+  try {
+    await fsp.copyFile(src, dest, getNodeFs().constants.COPYFILE_EXCL);
+  } catch (err) {
+    // deno-lint-ignore no-explicit-any
+    if ((err as any)?.code === "EEXIST") {
+      throw new Error(`'${displayDest}' already exists.`);
+    }
+    throw err;
+  }
+}
+
+function copyFileAtomicSync(
+  src: string,
+  dest: string,
+  displayDest: string,
+  overwrite: boolean,
+): void {
+  const fs = getNodeFs();
+  if (overwrite) {
+    fs.copyFileSync(src, dest);
+    return;
+  }
+  try {
+    fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL);
+  } catch (err) {
+    // deno-lint-ignore no-explicit-any
+    if ((err as any)?.code === "EEXIST") {
+      throw new Error(`'${displayDest}' already exists.`);
+    }
+    throw err;
+  }
+}
+
+async function assertNoSymlinkCycle(
+  linkPath: string,
+  targetInfo: FileInfo,
+  ancestors: readonly string[],
+  state: CopyState,
+): Promise<void> {
+  const targetReal = await getCachedRealPath(linkPath, state);
+  if (state.hasError) return;
+  const destRootReal = state.destRootReal;
+  const destRootInfo = state.destRootInfo;
+  if (
+    destRootReal !== undefined &&
+    (pathsEqual(targetReal, destRootReal) ||
+      (destRootInfo != null && isSameFile(targetInfo, destRootInfo)) ||
+      (await isSubpathWithIno(destRootReal, targetReal, targetInfo, state)) ||
+      (destRootInfo != null &&
+        (await isSubpathWithIno(
+          targetReal,
+          destRootReal,
+          destRootInfo,
+          state,
+        ))))
+  ) {
+    throw new Error(`Cannot copy cyclic symlink '${linkPath}'.`);
+  }
+  for (let i = 0; i < ancestors.length; i++) {
+    const ancestorReal = await getCachedRealPath(ancestors[i], state);
+    if (state.hasError) return;
+    if (
+      pathsEqual(targetReal, ancestorReal) ||
+      (await isSubpathWithIno(ancestorReal, targetReal, targetInfo, state))
+    ) {
+      throw new Error(`Cannot copy cyclic symlink '${linkPath}'.`);
+    }
+    if (targetInfo.ino !== 0) {
+      const ancestorInfo = await getCachedStat(ancestors[i], state);
+      if (state.hasError) return;
+      if (isSameFileOrUndefined(targetInfo, ancestorInfo)) {
+        throw new Error(`Cannot copy cyclic symlink '${linkPath}'.`);
+      }
+    }
+  }
+}
+
+function assertNoSymlinkCycleSync(
+  linkPath: string,
+  targetInfo: FileInfo,
+  ancestors: readonly string[],
+  ctx: CopySyncContext,
+): void {
+  const targetReal = getCachedRealPathSync(linkPath, ctx.realPathCache);
+  const { destRootReal, destRootInfo } = ctx;
+  if (
+    pathsEqual(targetReal, destRootReal) ||
+    isSameFile(targetInfo, destRootInfo) ||
+    isSubpathWithInoSync(destRootReal, targetReal, targetInfo, ctx.statCache) ||
+    isSubpathWithInoSync(targetReal, destRootReal, destRootInfo, ctx.statCache)
+  ) {
+    throw new Error(`Cannot copy cyclic symlink '${linkPath}'.`);
+  }
+  for (let i = 0; i < ancestors.length; i++) {
+    const ancestorReal = getCachedRealPathSync(ancestors[i], ctx.realPathCache);
+    if (
+      pathsEqual(targetReal, ancestorReal) ||
+      isSubpathWithInoSync(ancestorReal, targetReal, targetInfo, ctx.statCache)
+    ) {
+      throw new Error(`Cannot copy cyclic symlink '${linkPath}'.`);
+    }
+    if (targetInfo.ino !== 0) {
+      const ancestorInfo = getCachedStatSync(ancestors[i], ctx.statCache);
+      if (isSameFileOrUndefined(targetInfo, ancestorInfo)) {
+        throw new Error(`Cannot copy cyclic symlink '${linkPath}'.`);
+      }
+    }
+  }
+}
+
+function getCachedRealPath(
+  path: string,
+  state: CopyState,
+): Promise<string> {
+  let cached = state.realPathCache.get(path);
+  if (cached === undefined) {
+    cached = state.limiter.run(() =>
+      state.hasError ? Promise.resolve("") : canonicalPath(path)
+    );
+    state.realPathCache.set(path, cached);
+  }
+  return cached;
+}
+
+function getCachedRealPathSync(
+  path: string,
+  cache: Map<string, string>,
+): string {
+  let cached = cache.get(path);
+  if (cached === undefined) {
+    cached = canonicalPathSync(path);
+    cache.set(path, cached);
+  }
+  return cached;
+}
+
+function getCachedStat(
+  path: string,
+  state: CopyState,
+): Promise<FileInfo | undefined> {
+  let cached = state.statCache.get(path);
+  if (cached === undefined) {
+    cached = state.limiter.run(() =>
+      state.hasError ? Promise.resolve(undefined) : statTargetOrUndefined(path)
+    );
+    state.statCache.set(path, cached);
+  }
+  return cached;
+}
+
+function getCachedStatSync(
+  path: string,
+  cache: Map<string, FileInfo | undefined>,
+): FileInfo | undefined {
+  let cached = cache.get(path);
+  if (cached === undefined && !cache.has(path)) {
+    cached = statTargetSyncOrUndefined(path);
+    cache.set(path, cached);
+  }
+  return cached;
+}
+
+async function resolveEffectiveDest(
+  destTarget: string,
+): Promise<EffectiveDest | undefined> {
+  // resolve through existing ancestors and collapse any `..` segments in missing tails
+  let candidate = destTarget;
+  for (let pass = 0; pass < 2; pass++) {
+    if (pass > 0) {
+      try {
+        return {
+          effectivePath: await canonicalPath(candidate),
+          collapsedPath: candidate,
+        };
+      } catch (err) {
+        if (!isBrokenLinkError(err)) throw err;
+      }
+    }
+    const tail: string[] = [];
+    let current = candidate;
+    let ancestorReal: string | undefined;
+    while (true) {
+      const parent = dirname(current);
+      if (parent === current) break;
+      const seg = extractLastSegment(current, parent.length);
+      if (seg.length > 0) tail.push(seg);
+      current = parent;
+      try {
+        ancestorReal = await canonicalPath(current);
+        break;
+      } catch (err) {
+        if (!isNotFoundOrNotDirError(err)) throw err;
+      }
+    }
+    if (ancestorReal === undefined) return undefined;
+    if (tail.length === 0) {
+      return { effectivePath: ancestorReal, collapsedPath: ancestorReal };
+    }
+    tail.reverse();
+    const resolved = resolve(ancestorReal, ...tail);
+    if (resolved === candidate) {
+      return { effectivePath: resolved, collapsedPath: resolved };
+    }
+    candidate = resolved;
+  }
+  return { effectivePath: candidate, collapsedPath: candidate };
+}
+
+function resolveEffectiveDestSync(
+  destTarget: string,
+): EffectiveDest | undefined {
+  let candidate = destTarget;
+  for (let pass = 0; pass < 2; pass++) {
+    if (pass > 0) {
+      try {
+        return {
+          effectivePath: canonicalPathSync(candidate),
+          collapsedPath: candidate,
+        };
+      } catch (err) {
+        if (!isBrokenLinkError(err)) throw err;
+      }
+    }
+    const tail: string[] = [];
+    let current = candidate;
+    let ancestorReal: string | undefined;
+    while (true) {
+      const parent = dirname(current);
+      if (parent === current) break;
+      const seg = extractLastSegment(current, parent.length);
+      if (seg.length > 0) tail.push(seg);
+      current = parent;
+      try {
+        ancestorReal = canonicalPathSync(current);
+        break;
+      } catch (err) {
+        if (!isNotFoundOrNotDirError(err)) throw err;
+      }
+    }
+    if (ancestorReal === undefined) return undefined;
+    if (tail.length === 0) {
+      return { effectivePath: ancestorReal, collapsedPath: ancestorReal };
+    }
+    tail.reverse();
+    const resolved = resolve(ancestorReal, ...tail);
+    if (resolved === candidate) {
+      return { effectivePath: resolved, collapsedPath: resolved };
+    }
+    candidate = resolved;
+  }
+  return { effectivePath: candidate, collapsedPath: candidate };
+}
+
+// verify case-insensitive matches by inode on POSIX (e.g. macOS APFS) without walking above parent
+async function isSamePathWithIno(
+  candidate: string,
+  targetReal: string,
+  targetInfo: FileInfo,
+): Promise<boolean> {
+  if (pathsEqual(candidate, targetReal)) return true;
+  if (IS_WINDOWS || targetInfo.ino === 0) return false;
+  if (candidate.toLowerCase() !== targetReal.toLowerCase()) return false;
+  return isSameFileOrUndefined(
+    targetInfo,
+    await statTargetOrUndefined(candidate),
+  );
+}
+
+function isSamePathWithInoSync(
+  candidate: string,
+  targetReal: string,
+  targetInfo: FileInfo,
+): boolean {
+  if (pathsEqual(candidate, targetReal)) return true;
+  if (IS_WINDOWS || targetInfo.ino === 0) return false;
+  if (candidate.toLowerCase() !== targetReal.toLowerCase()) return false;
+  return isSameFileOrUndefined(
+    targetInfo,
+    statTargetSyncOrUndefined(candidate),
+  );
+}
+
+async function isSubpathWithIno(
+  child: string,
+  parentReal: string,
+  parentInfo: FileInfo,
+  state?: CopyState,
+): Promise<boolean> {
+  if (isSubpathOf(child, parentReal)) return true;
+  if (IS_WINDOWS || parentInfo.ino === 0) return false;
+  const ancestor = extractCaseInsensitiveAncestor(child, parentReal);
+  if (ancestor === undefined) return false;
+  const info = state !== undefined
+    ? await getCachedStat(ancestor, state)
+    : await statTargetOrUndefined(ancestor);
+  return isSameFileOrUndefined(parentInfo, info);
+}
+
+function isSubpathWithInoSync(
+  child: string,
+  parentReal: string,
+  parentInfo: FileInfo,
+  cache?: Map<string, FileInfo | undefined>,
+): boolean {
+  if (isSubpathOf(child, parentReal)) return true;
+  if (IS_WINDOWS || parentInfo.ino === 0) return false;
+  const ancestor = extractCaseInsensitiveAncestor(child, parentReal);
+  if (ancestor === undefined) return false;
+  const info = cache !== undefined
+    ? getCachedStatSync(ancestor, cache)
+    : statTargetSyncOrUndefined(ancestor);
+  return isSameFileOrUndefined(parentInfo, info);
+}
+
+function extractCaseInsensitiveAncestor(
+  child: string,
+  parent: string,
+): string | undefined {
+  const parentPrefix = resolvedDirPrefix(parent);
+  const childLower = child.toLowerCase();
+  const parentPrefixLower = parentPrefix.toLowerCase();
+  if (!childLower.startsWith(parentPrefixLower)) {
+    return undefined;
+  }
+  if (
+    child.length === childLower.length &&
+    parentPrefix.length === parentPrefixLower.length
+  ) {
+    return child.slice(0, parent.length);
+  }
+  // when Unicode case folding changes string length, locate the matching separator depth
+  let seps = 0;
+  for (let i = 0; i < parentPrefix.length; i++) {
+    if (parentPrefix.charCodeAt(i) === 47) seps++;
+  }
+  let seen = 0;
+  for (let i = 0; i < child.length; i++) {
+    if (child.charCodeAt(i) === 47) {
+      seen++;
+      if (seen === seps) return child.slice(0, i === 0 ? 1 : i);
+    }
+  }
+  return undefined;
+}
+
+function isSameFileOrUndefined(
+  a: FileInfo,
+  b: FileInfo | undefined,
+): boolean {
+  return b != null && isSameFile(a, b);
+}
+
+function extractLastSegment(path: string, start: number): string {
+  let segStart = start;
+  while (
+    segStart < path.length && isPlatformSepCode(path.charCodeAt(segStart))
+  ) {
+    segStart++;
+  }
+  let segEnd = path.length;
+  while (
+    segEnd > segStart && isPlatformSepCode(path.charCodeAt(segEnd - 1))
+  ) {
+    segEnd--;
+  }
+  return segEnd > segStart ? path.slice(segStart, segEnd) : "";
+}
+
+function isSameFile(a: FileInfo, b: FileInfo): boolean {
+  return a.ino !== 0 && a.dev === b.dev && a.ino === b.ino;
+}
+
+function pathsEqual(a: string, b: string): boolean {
+  return IS_WINDOWS ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function isSubpathOf(child: string, parent: string): boolean {
+  const prefix = resolvedDirPrefix(parent);
+  return IS_WINDOWS
+    ? child.toLowerCase().startsWith(prefix.toLowerCase())
+    : child.startsWith(prefix);
 }
 
 async function verifyExistingFile(
@@ -1224,6 +2402,86 @@ async function lstatOrUndefined(path: string): Promise<FileInfo | undefined> {
     if (isNotFoundOrNotDirError(err)) return undefined;
     throw err;
   }
+}
+
+async function statTargetOrUndefined(
+  path: string,
+): Promise<FileInfo | undefined> {
+  try {
+    return await stat(path);
+  } catch (err) {
+    if (isBrokenLinkError(err)) return undefined;
+    throw err;
+  }
+}
+
+function statTargetSyncOrUndefined(path: string): FileInfo | undefined {
+  try {
+    return getNodeFs().statSync(path, NO_THROW_STAT_OPTIONS);
+  } catch (err) {
+    if (isBrokenLinkError(err)) return undefined;
+    throw err;
+  }
+}
+
+// use realpath.native on Windows so 8.3 short paths (e.g. RUNNER~1) and SUBST drives match long paths
+function canonicalPath(path: string): Promise<string> {
+  if (!IS_WINDOWS) {
+    return realPath(path);
+  }
+  return new Promise<string>((resolvePath, reject) => {
+    try {
+      getNodeFs().realpath.native(path, (err, resolved) => {
+        if (!err) {
+          resolvePath(resolved);
+        } else if (isBrokenLinkError(err)) {
+          reject(err);
+        } else {
+          realPath(path).then(resolvePath, reject);
+        }
+      });
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function canonicalPathSync(path: string): string {
+  if (!IS_WINDOWS) {
+    return realPathSync(path);
+  }
+  try {
+    return getNodeFs().realpathSync.native(path);
+  } catch (err) {
+    if (isBrokenLinkError(err)) throw err;
+    return realPathSync(path);
+  }
+}
+
+async function canonicalPathOrUndefined(
+  path: string,
+): Promise<string | undefined> {
+  try {
+    return await canonicalPath(path);
+  } catch (err) {
+    if (isBrokenLinkError(err)) return undefined;
+    throw err;
+  }
+}
+
+function canonicalPathSyncOrUndefined(path: string): string | undefined {
+  try {
+    return canonicalPathSync(path);
+  } catch (err) {
+    if (isBrokenLinkError(err)) return undefined;
+    throw err;
+  }
+}
+
+function isBrokenLinkError(err: unknown): boolean {
+  // deno-lint-ignore no-explicit-any
+  const code = (err as any)?.code;
+  return code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP";
 }
 
 async function mapConcurrent<T>(

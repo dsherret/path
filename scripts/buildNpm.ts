@@ -39,6 +39,9 @@ await build({
     bugs: {
       url: "https://github.com/dsherret/path/issues",
     },
+    engines: {
+      node: "^20.16.0 || >=22.3.0",
+    },
     devDependencies: {
       "@types/node": "^24.0.0",
     },
@@ -57,15 +60,19 @@ await build({
 // bundles the esm output into a single mod.js so the published
 // package doesn't ship the jsr.io deps as many small files
 async function bundleIntoSingleFile() {
-  const bundle = await esbuild.build({
-    entryPoints: ["npm/esm/mod.js"],
-    bundle: true,
-    format: "esm",
-    platform: "neutral",
-    external: ["node:*"],
-    write: false,
-  });
-  await esbuild.stop();
+  let bundle;
+  try {
+    bundle = await esbuild.build({
+      entryPoints: ["npm/esm/mod.js"],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      external: ["node:*"],
+      write: false,
+    });
+  } finally {
+    await esbuild.stop();
+  }
   await Deno.remove("npm/esm/deps", { recursive: true });
   for await (const entry of Deno.readDir("npm/esm")) {
     if (entry.isFile && entry.name.endsWith(".js") && entry.name !== "mod.js") {

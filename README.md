@@ -27,7 +27,7 @@ const srcDir = path("src");
 console.log(srcDir.existsSync());
 
 const dataFile = srcDir.join("data.txt");
-dataFile.writeTextSync("Hello there!");
+dataFile.writeSync("Hello there!");
 ```
 
 Alternatively you can construct the `Path` class directly:

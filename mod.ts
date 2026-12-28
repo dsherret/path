@@ -283,7 +283,7 @@ export class Path {
 
   /**
    * Gets the directory path. In most cases, it is recommended
-   * to use `.parent()` instead since it will give you a `PathRef`.
+   * to use `.parent()` instead since it will give you a `Path`.
    */
   dirname(): string {
     return dirname(this.#path);
@@ -870,14 +870,14 @@ export class Path {
   }
 
   /** Writes the provided text to the file.
-   * @deprecated Use `.write(text)` instead — `write` now accepts strings.
+   * @deprecated Use `.write(text)` instead.
    */
   writeText(text: string, options?: _fs.WriteFileOptions): Promise<this> {
     return this.write(text, options);
   }
 
   /** Synchronously writes the provided text to the file.
-   * @deprecated Use `.writeSync(text)` instead — `writeSync` now accepts strings.
+   * @deprecated Use `.writeSync(text)` instead.
    */
   writeTextSync(text: string, options?: _fs.WriteFileOptions): this {
     return this.writeSync(text, options);
@@ -1031,12 +1031,12 @@ export class Path {
     return this;
   }
 
-  /** Creates a new file or opens the existing one. */
+  /** Creates a new file or truncates an existing one. */
   create(): Promise<FsFileWrapper> {
     return this.open(CREATE_OPEN_OPTIONS);
   }
 
-  /** Synchronously creates a new file or opens the existing one. */
+  /** Synchronously creates a new file or truncates an existing one. */
   createSync(): FsFileWrapper {
     return this.openSync(CREATE_OPEN_OPTIONS);
   }
@@ -1126,7 +1126,7 @@ export class Path {
    * Ensures that the file exists.
    * If the file that is requested to be created is in directories that do
    * not exist these directories are created. If the file already exists,
-   * it is NOTMODIFIED.
+   * it is not modified.
    */
   async ensureFile(): Promise<this> {
     await _fs.ensureFile(this.#path);
@@ -1137,7 +1137,7 @@ export class Path {
    * Synchronously ensures that the file exists.
    * If the file that is requested to be created is in directories that do
    * not exist these directories are created. If the file already exists,
-   * it is NOTMODIFIED.
+   * it is not modified.
    */
   ensureFileSync(): this {
     _fs.ensureFileSync(this.#path);

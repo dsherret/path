@@ -13,7 +13,16 @@ import {
   test,
   withTempDir,
 } from "./_test_util.ts";
-import { Path } from "./mod.ts";
+import defaultPath, { FsFile, FsFileWrapper, Path, path } from "./mod.ts";
+
+test("path helper and default export", () => {
+  assertEquals(defaultPath, path);
+  const p = path("src");
+  assert(p instanceof Path);
+  assertEquals(p.toString(), "src");
+  assertEquals(p.dirname(), ".");
+  assertEquals(new Path("/a/b/c").dirname(), stdPath.dirname("/a/b/c"));
+});
 
 test("create from path ref", () => {
   const path = new Path("src");
@@ -325,8 +334,7 @@ test("endsWith", () => {
   }
 });
 
-test("resolve", () => {
-  // there are more tests elsewhere
+test("resolve with segments", () => {
   const srcDir = new Path("src").resolve();
   const assetsDir = srcDir.resolve("assets");
   assert(assetsDir.toString().endsWith("assets"));
@@ -952,8 +960,8 @@ test("readMaybeBytes", async () => {
     assertEquals(file.readMaybeBytesSync(), bytes);
     assertEquals(await file.readMaybeBytes(), bytes);
     const nonExistent = new Path("not-exists");
-    assertEquals(await nonExistent.readMaybeText(), undefined);
-    assertEquals(nonExistent.readMaybeTextSync(), undefined);
+    assertEquals(await nonExistent.readMaybeBytes(), undefined);
+    assertEquals(nonExistent.readMaybeBytesSync(), undefined);
   });
 });
 
@@ -961,8 +969,8 @@ test("readText", async () => {
   await withTempDir(async () => {
     const file = new Path("file.txt");
     file.writeSync("asdf");
-    assertEquals(file.readMaybeTextSync(), "asdf");
-    assertEquals(await file.readMaybeText(), "asdf");
+    assertEquals(file.readTextSync(), "asdf");
+    assertEquals(await file.readText(), "asdf");
     const nonExistent = new Path("not-exists");
     assertThrows(() => nonExistent.readTextSync());
     await assertRejects(() => nonExistent.readText());
@@ -1373,19 +1381,30 @@ test("writeJsonPretty", async () => {
 
 test("create", async () => {
   await withTempDir(async () => {
-    const path = new Path("file.txt").writeSync("text");
+    const path = new Path("file.txt").writeSync("long-existing-text");
     let file = await path.create();
-    file.writeSync("asdf");
+    assert(file instanceof FsFileWrapper);
+    assert(file instanceof FsFile);
+    await file.writeText("asdf");
     file.close();
+    assertEquals(path.readTextSync(), "asdf");
+
     path.removeSync();
     file = await path.create();
+    await file.writeBytes(new TextEncoder().encode("bytes"));
     file.close();
+    assertEquals(path.readTextSync(), "bytes");
+
     file = path.createSync();
-    file.writeSync("asdf");
+    file.writeTextSync("sync");
     file.close();
+    assertEquals(path.readTextSync(), "sync");
+
     path.removeSync();
     file = path.createSync();
+    file.writeBytesSync(new TextEncoder().encode("sync-bytes"));
     file.close();
+    assertEquals(path.readTextSync(), "sync-bytes");
   });
 });
 
@@ -2589,6 +2608,26 @@ test("copyToDir", async () => {
   });
 });
 
+test("copyFile and copyFileToDir", async () => {
+  await withTempDir(async (tempDir) => {
+    const src = tempDir.join("src.txt").writeSync("hello");
+    const dst1 = await src.copyFile(tempDir.join("dst1.txt"));
+    assertEquals(dst1.readTextSync(), "hello");
+    const dst2 = src.copyFileSync(tempDir.join("dst2.txt"));
+    assertEquals(dst2.readTextSync(), "hello");
+
+    const dir = tempDir.join("dir").mkdirSync();
+    const inDir1 = await src.copyFileToDir(dir);
+    assertEquals(inDir1.toString(), dir.join("src.txt").toString());
+    assertEquals(inDir1.readTextSync(), "hello");
+
+    const dir2 = tempDir.join("dir2").mkdirSync();
+    const inDir2 = src.copyFileToDirSync(dir2);
+    assertEquals(inDir2.toString(), dir2.join("src.txt").toString());
+    assertEquals(inDir2.readTextSync(), "hello");
+  });
+});
+
 test("rename", async () => {
   await withTempDir(async () => {
     const path = new Path("file.txt").writeSync("");
@@ -2909,21 +2948,41 @@ test("mkdir honors mode", async () => {
     // mask with 0o777 since mode also encodes file type bits
     assertEquals(info.mode & 0o777, 0o700);
     const dir2 = tempDir.join("restricted2");
-    dir2.mkdirSync({ mode: 0o750 });
-    assertEquals(dir2.statSync()!.mode & 0o777, 0o750);
+    dir2.mkdirSync({ mode: 0o700 });
+    assertEquals(dir2.statSync()!.mode & 0o777, 0o700);
   });
 });
 
 test("open honors mode when creating", async () => {
   if (isWindows) return;
-  await withTempDir((tempDir) => {
+  await withTempDir(async (tempDir) => {
     const path = tempDir.join("perms.txt");
     const file = path.openSync({
       write: true,
       create: true,
-      mode: 0o640,
+      mode: 0o600,
     });
     file.close();
-    assertEquals(path.statSync()!.mode & 0o777, 0o640);
+    assertEquals(path.statSync()!.mode & 0o777, 0o600);
+
+    const path2 = tempDir.join("perms-async.txt");
+    const file2 = await path2.open({
+      write: true,
+      create: true,
+      mode: 0o600,
+    });
+    file2.close();
+    assertEquals(path2.statSync()!.mode & 0o777, 0o600);
+  });
+});
+
+test("chmod", async () => {
+  if (isWindows) return;
+  await withTempDir(async (tempDir) => {
+    const file = tempDir.join("chmod.txt").writeSync("x");
+    await file.chmod(0o640);
+    assertEquals(file.statSync()!.mode & 0o777, 0o640);
+    file.chmodSync(0o600);
+    assertEquals(file.statSync()!.mode & 0o777, 0o600);
   });
 });

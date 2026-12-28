@@ -6,7 +6,9 @@
   },
   "publish": {
     "exclude": [
-      "scripts"
+      "scripts",
+      "mod.test.ts",
+      "_test_util.ts"
     ]
   },
   "exclude": [

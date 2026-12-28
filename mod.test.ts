@@ -1469,19 +1469,111 @@ test("remove", async () => {
     assertThrows(() => new Path("").removeSync({ recursive: true }), Error);
     assert(target.existsSync());
 
-    // trailing separator on a regular file does not delete the file
-    const trailingSlashFile = new Path(`target.txt${stdPath.sep}`);
-    await assertRejects(() => trailingSlashFile.remove(), Error);
-    assertThrows(() => trailingSlashFile.removeSync(), Error);
+    // trailing separators on files, symlinks, and missing paths reject without touching targets
+    for (const sep of isWindows ? ["\\", "/"] : ["/"]) {
+      const trailingSlashFile = new Path(`target.txt${sep}`);
+      await assertRejects(() => trailingSlashFile.remove(), Error);
+      assertThrows(() => trailingSlashFile.removeSync(), Error);
+      await assertRejects(
+        () => trailingSlashFile.remove({ recursive: true }),
+        Error,
+      );
+      assertThrows(
+        () => trailingSlashFile.removeSync({ recursive: true }),
+        Error,
+      );
+      assert(target.existsSync());
+
+      const trailingMissing = new Path(`missing-dir${sep}`);
+      await assertRejects(() => trailingMissing.remove(), Error);
+      assertThrows(() => trailingMissing.removeSync(), Error);
+      await assertRejects(
+        () => trailingMissing.remove({ recursive: true }),
+        Error,
+      );
+      assertThrows(
+        () => trailingMissing.removeSync({ recursive: true }),
+        Error,
+      );
+    }
+
+    const trailingFileLink = new Path("trailing-file-link");
+    trailingFileLink.symlinkToSync(target, { kind: "absolute" });
+    const trailingDirLink = new Path("trailing-dir-link");
+    trailingDirLink.symlinkToSync(dirTarget, { kind: "absolute" });
+    const trailingBrokenLink = new Path("trailing-broken-link");
+    trailingBrokenLink.symlinkToSync("no-such-entry", { type: "file" });
+    for (
+      const linkName of [
+        "trailing-file-link",
+        "trailing-dir-link",
+        "trailing-broken-link",
+      ]
+    ) {
+      const p = new Path(`${linkName}${stdPath.sep}`);
+      await assertRejects(() => p.remove(), Error);
+      assertThrows(() => p.removeSync(), Error);
+      await assertRejects(() => p.remove({ recursive: true }), Error);
+      assertThrows(() => p.removeSync({ recursive: true }), Error);
+    }
+    assert(trailingFileLink.isSymlinkSync());
+    assert(trailingDirLink.isSymlinkSync());
+    assert(trailingBrokenLink.isSymlinkSync());
+    assertEquals(dirTarget.join("nested.txt").readTextSync(), "keep");
+
+    // trailing separator on real directories removes empty/recursive dirs and rejects non-empty non-recursive
+    const trailingDirAsync = new Path("trailing-empty-async").mkdirSync();
+    await new Path(`trailing-empty-async${stdPath.sep}`).remove();
+    assert(!trailingDirAsync.existsSync());
+    const trailingDirSync = new Path("trailing-empty-sync").mkdirSync();
+    new Path(`trailing-empty-sync${stdPath.sep}`).removeSync();
+    assert(!trailingDirSync.existsSync());
+
+    const trailingNonEmpty = new Path("trailing-non-empty").mkdirSync();
+    trailingNonEmpty.join("child.txt").writeSync("keep");
     await assertRejects(
-      () => trailingSlashFile.remove({ recursive: true }),
+      () => new Path(`trailing-non-empty${stdPath.sep}`).remove(),
       Error,
     );
     assertThrows(
-      () => trailingSlashFile.removeSync({ recursive: true }),
+      () => new Path(`trailing-non-empty${stdPath.sep}`).removeSync(),
       Error,
     );
-    assert(target.existsSync());
+    assertEquals(trailingNonEmpty.join("child.txt").readTextSync(), "keep");
+    await new Path(`trailing-non-empty${stdPath.sep}`).remove({
+      recursive: true,
+    });
+    assert(!trailingNonEmpty.existsSync());
+
+    const trailingNonEmptySync = new Path("trailing-non-empty-sync")
+      .mkdirSync();
+    trailingNonEmptySync.join("child.txt").writeSync("keep");
+    new Path(`trailing-non-empty-sync${stdPath.sep}`).removeSync({
+      recursive: true,
+    });
+    assert(!trailingNonEmptySync.existsSync());
+
+    // dot-ending paths reject without deleting cwd or the target directory
+    const dotSub = new Path("dot-sub").mkdirSync();
+    await assertRejects(() => new Path(`.${stdPath.sep}`).remove(), Error);
+    assertThrows(() => new Path(`.${stdPath.sep}`).removeSync(), Error);
+    await assertRejects(
+      () => new Path(`.${stdPath.sep}`).remove({ recursive: true }),
+      Error,
+    );
+    assertThrows(
+      () => new Path(`.${stdPath.sep}`).removeSync({ recursive: true }),
+      Error,
+    );
+    await assertRejects(
+      () => new Path(`dot-sub${stdPath.sep}.`).remove(),
+      Error,
+    );
+    assertThrows(
+      () => new Path(`dot-sub${stdPath.sep}.`).removeSync(),
+      Error,
+    );
+    assert(dotSub.isDirSync());
   });
 });
 
@@ -1501,10 +1593,47 @@ test("ensureRemove", async () => {
     new Path("").ensureRemoveSync({ recursive: true });
     assert(file.existsSync());
 
-    // trailing separator on a regular file does not delete the file
-    await new Path(`file.txt${stdPath.sep}`).ensureRemove();
-    new Path(`file.txt${stdPath.sep}`).ensureRemoveSync();
-    assert(file.existsSync());
+    // trailing separators on files, symlinks, and missing paths are no-ops without touching targets
+    for (const sep of isWindows ? ["\\", "/"] : ["/"]) {
+      await new Path(`file.txt${sep}`).ensureRemove();
+      new Path(`file.txt${sep}`).ensureRemoveSync();
+      await new Path(`file.txt${sep}`).ensureRemove({ recursive: true });
+      new Path(`file.txt${sep}`).ensureRemoveSync({ recursive: true });
+      assert(file.existsSync());
+
+      await new Path(`no-such-dir${sep}`).ensureRemove();
+      new Path(`no-such-dir${sep}`).ensureRemoveSync();
+      await new Path(`no-such-dir${sep}`).ensureRemove({ recursive: true });
+      new Path(`no-such-dir${sep}`).ensureRemoveSync({ recursive: true });
+    }
+
+    const linkTargetDir = new Path("link-target-dir").mkdirSync();
+    linkTargetDir.join("keep.txt").writeSync("keep");
+    const linkToDir = new Path("link-to-dir");
+    linkToDir.symlinkToSync(linkTargetDir, { kind: "absolute" });
+    await new Path(`link-to-dir${stdPath.sep}`).ensureRemove();
+    new Path(`link-to-dir${stdPath.sep}`).ensureRemoveSync();
+    await new Path(`link-to-dir${stdPath.sep}`).ensureRemove({
+      recursive: true,
+    });
+    new Path(`link-to-dir${stdPath.sep}`).ensureRemoveSync({ recursive: true });
+    assert(linkToDir.isSymlinkSync());
+    assertEquals(linkTargetDir.join("keep.txt").readTextSync(), "keep");
+
+    // dot-ending paths still reject instead of deleting cwd
+    await assertRejects(
+      () => new Path(`.${stdPath.sep}`).ensureRemove(),
+      Error,
+    );
+    assertThrows(() => new Path(`.${stdPath.sep}`).ensureRemoveSync(), Error);
+    await assertRejects(
+      () => new Path(`.${stdPath.sep}`).ensureRemove({ recursive: true }),
+      Error,
+    );
+    assertThrows(
+      () => new Path(`.${stdPath.sep}`).ensureRemoveSync({ recursive: true }),
+      Error,
+    );
 
     // path beneath regular file is treated as not found
     await file.join("child").ensureRemove();
@@ -1665,16 +1794,70 @@ test("ensureFile", async () => {
     await assertRejects(() => brokenLink.ensureFile(), Error, "is not a file");
     assertThrows(() => brokenLink.ensureFileSync(), Error, "is not a file");
 
-    // empty path and trailing-separator paths fail cleanly
+    // empty, trailing-separator, and dot-ending paths fail cleanly
     await assertRejects(() => new Path("").ensureFile(), Error);
     assertThrows(() => new Path("").ensureFileSync(), Error);
-    const trailingMissing = new Path(`missing-dir-like${stdPath.sep}`);
-    await assertRejects(() => trailingMissing.ensureFile(), Error);
-    assertThrows(() => trailingMissing.ensureFileSync(), Error);
-    assert(!new Path("missing-dir-like").existsSync());
-    const trailingExisting = new Path(`${file.toString()}${stdPath.sep}`);
-    await assertRejects(() => trailingExisting.ensureFile(), Error);
-    assertThrows(() => trailingExisting.ensureFileSync(), Error);
+    for (const sep of isWindows ? ["\\", "/"] : ["/"]) {
+      const trailingMissing = new Path(`missing-parent${sep}child${sep}`);
+      await assertRejects(() => trailingMissing.ensureFile(), Error);
+      assertThrows(() => trailingMissing.ensureFileSync(), Error);
+      assert(!new Path("missing-parent").existsSync());
+
+      const trailingExisting = new Path(`${file.toString()}${sep}`);
+      await assertRejects(() => trailingExisting.ensureFile(), Error);
+      assertThrows(() => trailingExisting.ensureFileSync(), Error);
+      assertEquals(file.readTextSync(), "keep me");
+
+      const trailingFileLink = new Path(`${fileLink.toString()}${sep}`);
+      await assertRejects(() => trailingFileLink.ensureFile(), Error);
+      assertThrows(() => trailingFileLink.ensureFileSync(), Error);
+
+      const trailingBrokenLink = new Path(`${brokenLink.toString()}${sep}`);
+      await assertRejects(() => trailingBrokenLink.ensureFile(), Error);
+      assertThrows(() => trailingBrokenLink.ensureFileSync(), Error);
+
+      const trailingDir = new Path(`${dir.toString()}${sep}`);
+      await assertRejects(
+        () => trailingDir.ensureFile(),
+        Error,
+        "is not a file",
+      );
+      assertThrows(
+        () => trailingDir.ensureFileSync(),
+        Error,
+        "is not a file",
+      );
+
+      const trailingDirLink = new Path(`${dirLink.toString()}${sep}`);
+      await assertRejects(
+        () => trailingDirLink.ensureFile(),
+        Error,
+        "is not a file",
+      );
+      assertThrows(
+        () => trailingDirLink.ensureFileSync(),
+        Error,
+        "is not a file",
+      );
+    }
+
+    const dotFile = new Path(`${file.toString()}${stdPath.sep}.`);
+    await assertRejects(() => dotFile.ensureFile(), Error);
+    assertThrows(() => dotFile.ensureFileSync(), Error);
+    const dotMissing = new Path(`missing-dot${stdPath.sep}.`);
+    await assertRejects(() => dotMissing.ensureFile(), Error);
+    assertThrows(() => dotMissing.ensureFileSync(), Error);
+    assert(!new Path("missing-dot").existsSync());
+    await assertRejects(
+      () => new Path(`${dir.toString()}${stdPath.sep}.`).ensureFile(),
+      Error,
+      "is not a file",
+    );
+    assertThrows(
+      () => new Path(`${dir.toString()}${stdPath.sep}.`).ensureFileSync(),
+      Error,
+      "is not a file",
+    );
   });
 });
 

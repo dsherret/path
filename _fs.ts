@@ -1,7 +1,22 @@
-import { dirname, join } from "@std/path";
+import {
+  dirname,
+  isAbsolute,
+  join,
+  parse,
+  resolve,
+  SEPARATOR,
+} from "@std/path";
 
 const IS_WINDOWS = globalThis.process?.platform === "win32";
 const NO_THROW_STAT_OPTIONS = { throwIfNoEntry: false } as const;
+const WITH_FILE_TYPES_OPTIONS = { withFileTypes: true } as const;
+const RM_RECURSIVE_OPTIONS = { recursive: true } as const;
+const RM_RECURSIVE_FORCE_OPTIONS = { recursive: true, force: true } as const;
+const ENSURE_FILE_OPEN_OPTIONS: OpenOptions = {
+  write: true,
+  createNew: true,
+};
+const FS_CONCURRENCY = 16;
 const STREAM_READ_CHUNK_SIZE = 65536;
 const APPEND_FILE_OPTIONS = { flag: "a" } as const;
 const textEncoder = new TextEncoder();
@@ -493,15 +508,28 @@ export function symlinkSyncFn(
   getNodeFs().symlinkSync(target, path, type?.type);
 }
 
-export async function* readDir(path: string): AsyncGenerator<DirEntryInfo> {
-  const entries = await getNodeFsPromises().readdir(path, {
-    withFileTypes: true,
-  });
-  yield* entries;
+export function readDirEntries(path: string): Promise<DirEntryInfo[]> {
+  try {
+    return getNodeFsPromises().readdir(path, WITH_FILE_TYPES_OPTIONS);
+  } catch (err) {
+    return Promise.reject(err);
+  }
 }
 
-export function* readDirSync(path: string): Generator<DirEntryInfo> {
-  yield* getNodeFs().readdirSync(path, { withFileTypes: true });
+export function readDirEntriesSync(path: string): DirEntryInfo[] {
+  return getNodeFs().readdirSync(path, WITH_FILE_TYPES_OPTIONS);
+}
+
+export function readDirNames(path: string): Promise<string[]> {
+  try {
+    return getNodeFsPromises().readdir(path);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+}
+
+export function readDirNamesSync(path: string): string[] {
+  return getNodeFs().readdirSync(path);
 }
 
 export async function readFile(
@@ -764,29 +792,166 @@ export async function remove(
   path: string,
   options?: RemoveOptions,
 ): Promise<void> {
+  if (endsWithDotSegment(path)) {
+    throw createInvalidArgError(`EINVAL: invalid argument, remove '${path}'`);
+  }
+  const target = resolvePathPreservingTrailingSep(path);
+  const fsp = getNodeFsPromises();
+  if (endsWithPlatformSep(target)) {
+    const stripped = stripTrailingPlatformSeps(target);
+    if (stripped !== undefined) {
+      // inspect the entry itself so trailing separators cannot delete files or traverse symlinks
+      const info = await lstatOrUndefined(stripped);
+      if (info != null && !info.isDirectory()) {
+        throw createNotDirError(`ENOTDIR: not a directory, remove '${path}'`);
+      }
+      if (!options?.recursive) {
+        await fsp.rmdir(target);
+        return;
+      }
+    }
+  }
   if (options?.recursive) {
-    await getNodeFsPromises().rm(path, { recursive: true });
+    await fsp.rm(target, RM_RECURSIVE_OPTIONS);
     return;
   }
   // without `recursive`, remove files and empty directories only
-  const info = await getNodeFsPromises().lstat(path);
-  if (info.isDirectory()) {
-    await getNodeFsPromises().rmdir(path);
-  } else {
-    await getNodeFsPromises().unlink(path);
+  try {
+    await fsp.unlink(target);
+  } catch (err) {
+    // deno-lint-ignore no-explicit-any
+    const code = (err as any)?.code;
+    if (code === "EISDIR") {
+      await fsp.rmdir(target);
+      return;
+    }
+    if (code === "EPERM") {
+      // macOS and Windows return EPERM when unlinking directories (and Windows directory symlinks/junctions)
+      const info = await lstatOrUndefined(target);
+      if (info?.isDirectory()) {
+        await fsp.rmdir(target);
+        return;
+      }
+      if (IS_WINDOWS && info?.isSymbolicLink()) {
+        try {
+          await fsp.rmdir(target);
+          return;
+        } catch {
+          throw err;
+        }
+      }
+    }
+    throw err;
   }
 }
 
 export function removeSync(path: string, options?: RemoveOptions): void {
+  if (endsWithDotSegment(path)) {
+    throw createInvalidArgError(`EINVAL: invalid argument, remove '${path}'`);
+  }
+  const fs = getNodeFs();
+  if (endsWithPlatformSep(path)) {
+    const stripped = stripTrailingPlatformSeps(path);
+    if (stripped !== undefined) {
+      // inspect the entry itself so trailing separators cannot delete files or traverse symlinks
+      const info = lstatSyncOrUndefined(stripped);
+      if (info != null && !info.isDirectory()) {
+        throw createNotDirError(`ENOTDIR: not a directory, remove '${path}'`);
+      }
+      if (!options?.recursive) {
+        fs.rmdirSync(path);
+        return;
+      }
+    }
+  }
   if (options?.recursive) {
-    getNodeFs().rmSync(path, { recursive: true });
+    fs.rmSync(path, RM_RECURSIVE_OPTIONS);
     return;
   }
-  const info = getNodeFs().lstatSync(path);
-  if (info.isDirectory()) {
-    getNodeFs().rmdirSync(path);
-  } else {
-    getNodeFs().unlinkSync(path);
+  try {
+    fs.unlinkSync(path);
+  } catch (err) {
+    // deno-lint-ignore no-explicit-any
+    const code = (err as any)?.code;
+    if (code === "EISDIR") {
+      fs.rmdirSync(path);
+      return;
+    }
+    if (code === "EPERM") {
+      const info = lstatSyncOrUndefined(path);
+      if (info?.isDirectory()) {
+        fs.rmdirSync(path);
+        return;
+      }
+      if (IS_WINDOWS && info?.isSymbolicLink()) {
+        try {
+          fs.rmdirSync(path);
+          return;
+        } catch {
+          throw err;
+        }
+      }
+    }
+    throw err;
+  }
+}
+
+export async function ensureRemove(
+  path: string,
+  options?: RemoveOptions,
+): Promise<void> {
+  if (options?.recursive) {
+    if (endsWithDotSegment(path)) {
+      throw createInvalidArgError(`EINVAL: invalid argument, remove '${path}'`);
+    }
+    const target = resolvePathPreservingTrailingSep(path);
+    if (endsWithPlatformSep(target)) {
+      const stripped = stripTrailingPlatformSeps(target);
+      if (stripped !== undefined) {
+        const info = await lstatOrUndefined(stripped);
+        if (info == null || !info.isDirectory()) return;
+      }
+    }
+    try {
+      await getNodeFsPromises().rm(target, RM_RECURSIVE_FORCE_OPTIONS);
+    } catch (err) {
+      if (!isNotFoundOrNotDirError(err)) throw err;
+    }
+    return;
+  }
+  try {
+    await remove(path);
+  } catch (err) {
+    if (!isNotFoundOrNotDirError(err)) throw err;
+  }
+}
+
+export function ensureRemoveSync(
+  path: string,
+  options?: RemoveOptions,
+): void {
+  if (options?.recursive) {
+    if (endsWithDotSegment(path)) {
+      throw createInvalidArgError(`EINVAL: invalid argument, remove '${path}'`);
+    }
+    if (endsWithPlatformSep(path)) {
+      const stripped = stripTrailingPlatformSeps(path);
+      if (stripped !== undefined) {
+        const info = lstatSyncOrUndefined(stripped);
+        if (info == null || !info.isDirectory()) return;
+      }
+    }
+    try {
+      getNodeFs().rmSync(path, RM_RECURSIVE_FORCE_OPTIONS);
+    } catch (err) {
+      if (!isNotFoundOrNotDirError(err)) throw err;
+    }
+    return;
+  }
+  try {
+    removeSync(path);
+  } catch (err) {
+    if (!isNotFoundOrNotDirError(err)) throw err;
   }
 }
 
@@ -826,49 +991,77 @@ export function ensureDirSync(path: string): void {
 }
 
 export async function ensureFile(path: string): Promise<void> {
-  const info = await lstatOrUndefined(path);
-  if (info != null) {
-    if (info.isFile()) return;
-    throw new Error(`Path '${path}' already exists and is not a file.`);
+  if (endsWithPlatformSep(path) || endsWithDotSegment(path)) {
+    const info = await statOrUndefined(path);
+    if (info?.isDirectory()) {
+      throw new Error(`Path '${path}' already exists and is not a file.`);
+    }
+    throw createNotDirError(`ENOTDIR: not a directory, open '${path}'`);
   }
-  await mkdirFn(dirname(path), { recursive: true });
-  (await createFile(path)).close();
+  const target = resolvePathPreservingTrailingSep(path);
+  if (await verifyExistingFile(target, path)) return;
+  try {
+    await createExclusiveFile(target, path);
+  } catch (err) {
+    if (target.length === 0 || !isNotFoundError(err)) throw err;
+    await mkdirFn(dirname(target), { recursive: true });
+    await createExclusiveFile(target, path);
+  }
 }
 
 export function ensureFileSync(path: string): void {
-  const info = lstatSyncOrUndefined(path);
-  if (info != null) {
-    if (info.isFile()) return;
-    throw new Error(`Path '${path}' already exists and is not a file.`);
+  if (endsWithPlatformSep(path) || endsWithDotSegment(path)) {
+    const info = statSyncOrUndefined(path);
+    if (info?.isDirectory()) {
+      throw new Error(`Path '${path}' already exists and is not a file.`);
+    }
+    throw createNotDirError(`ENOTDIR: not a directory, open '${path}'`);
   }
-  mkdirSyncFn(dirname(path), { recursive: true });
-  createFileSync(path).close();
+  if (verifyExistingFileSync(path)) return;
+  try {
+    createExclusiveFileSync(path);
+  } catch (err) {
+    if (path.length === 0 || !isNotFoundError(err)) throw err;
+    mkdirSyncFn(dirname(path), { recursive: true });
+    createExclusiveFileSync(path);
+  }
 }
 
 export async function emptyDir(path: string): Promise<void> {
+  const target = path.length === 0 ? path : resolve(path);
+  let names: string[];
   try {
-    const entries: DirEntryInfo[] = [];
-    for await (const entry of readDir(path)) {
-      entries.push(entry);
-    }
-    for (const entry of entries) {
-      await remove(join(path, entry.name), { recursive: true });
-    }
+    names = await readDirNames(target);
   } catch (err) {
-    if (!isNotFoundError(err)) throw err;
-    await mkdirFn(path, { recursive: true });
+    if (target.length === 0 || !isNotFoundError(err)) throw err;
+    await mkdirFn(target, { recursive: true });
+    return;
   }
+  if (names.length === 0) return;
+  const prefix = resolvedDirPrefix(target);
+  const fsp = getNodeFsPromises();
+  await mapConcurrent(
+    names,
+    FS_CONCURRENCY,
+    (name) => fsp.rm(prefix + name, RM_RECURSIVE_FORCE_OPTIONS),
+  );
 }
 
 export function emptyDirSync(path: string): void {
+  const target = path.length === 0 ? path : resolve(path);
+  let names: string[];
   try {
-    const entries = [...readDirSync(path)];
-    for (const entry of entries) {
-      removeSync(join(path, entry.name), { recursive: true });
-    }
+    names = readDirNamesSync(target);
   } catch (err) {
-    if (!isNotFoundError(err)) throw err;
-    mkdirSyncFn(path, { recursive: true });
+    if (target.length === 0 || !isNotFoundError(err)) throw err;
+    mkdirSyncFn(target, { recursive: true });
+    return;
+  }
+  if (names.length === 0) return;
+  const fs = getNodeFs();
+  const prefix = resolvedDirPrefix(target);
+  for (let i = 0; i < names.length; i++) {
+    fs.rmSync(prefix + names[i], RM_RECURSIVE_FORCE_OPTIONS);
   }
 }
 
@@ -911,9 +1104,9 @@ async function copyRecursive(
     if (destInfo == null) {
       await mkdirFn(dest, { recursive: true });
     }
-    for await (const entry of readDir(src)) {
-      const srcChild = join(src, entry.name);
-      const destChild = join(dest, entry.name);
+    for (const name of await readDirNames(src)) {
+      const srcChild = join(src, name);
+      const destChild = join(dest, name);
       const childInfo = await stat(srcChild);
       await copyRecursive(srcChild, destChild, childInfo, overwrite);
     }
@@ -946,9 +1139,9 @@ function copyRecursiveSync(
     if (destInfo == null) {
       mkdirSyncFn(dest, { recursive: true });
     }
-    for (const entry of readDirSync(src)) {
-      const srcChild = join(src, entry.name);
-      const destChild = join(dest, entry.name);
+    for (const name of readDirNamesSync(src)) {
+      const srcChild = join(src, name);
+      const destChild = join(dest, name);
       const childInfo = statSync(srcChild);
       copyRecursiveSync(srcChild, destChild, childInfo, overwrite);
     }
@@ -962,6 +1155,68 @@ function copyRecursiveSync(
   }
 }
 
+async function verifyExistingFile(
+  resolvedPath: string,
+  displayPath: string,
+): Promise<boolean> {
+  const info = await lstatOrUndefined(resolvedPath);
+  if (info == null) return false;
+  if (info.isFile()) return true;
+  if (info.isSymbolicLink()) {
+    const target = await statOrUndefined(resolvedPath);
+    if (target?.isFile()) return true;
+  }
+  throw new Error(`Path '${displayPath}' already exists and is not a file.`);
+}
+
+function verifyExistingFileSync(path: string): boolean {
+  const info = lstatSyncOrUndefined(path);
+  if (info == null) return false;
+  if (info.isFile()) return true;
+  if (info.isSymbolicLink()) {
+    const target = statSyncOrUndefined(path);
+    if (target?.isFile()) return true;
+  }
+  throw new Error(`Path '${path}' already exists and is not a file.`);
+}
+
+async function createExclusiveFile(
+  resolvedPath: string,
+  displayPath: string,
+): Promise<void> {
+  try {
+    const file = await openFile(resolvedPath, ENSURE_FILE_OPEN_OPTIONS);
+    await closeFileAsync(file);
+  } catch (err) {
+    // deno-lint-ignore no-explicit-any
+    if ((err as any)?.code === "EEXIST") {
+      if (await verifyExistingFile(resolvedPath, displayPath)) return;
+    }
+    throw err;
+  }
+}
+
+function createExclusiveFileSync(path: string): void {
+  try {
+    openFileSync(path, ENSURE_FILE_OPEN_OPTIONS).close();
+  } catch (err) {
+    // deno-lint-ignore no-explicit-any
+    if ((err as any)?.code === "EEXIST") {
+      if (verifyExistingFileSync(path)) return;
+    }
+    throw err;
+  }
+}
+
+async function statOrUndefined(path: string): Promise<FileInfo | undefined> {
+  try {
+    return await stat(path);
+  } catch (err) {
+    if (isNotFoundOrNotDirError(err)) return undefined;
+    throw err;
+  }
+}
+
 async function lstatOrUndefined(path: string): Promise<FileInfo | undefined> {
   try {
     return await lstat(path);
@@ -969,6 +1224,167 @@ async function lstatOrUndefined(path: string): Promise<FileInfo | undefined> {
     if (isNotFoundOrNotDirError(err)) return undefined;
     throw err;
   }
+}
+
+async function mapConcurrent<T>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  const len = items.length;
+  if (len === 0) return;
+  const workerCount = Math.min(Math.max(1, concurrency), len);
+  let index = 0;
+  let hasError = false;
+  let firstError: unknown;
+  const worker = async () => {
+    while (!hasError) {
+      const i = index++;
+      if (i >= len) return;
+      try {
+        await fn(items[i]);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  };
+  if (workerCount === 1) {
+    await worker();
+  } else {
+    const workers: Promise<void>[] = new Array(workerCount);
+    for (let i = 0; i < workerCount; i++) {
+      workers[i] = worker();
+    }
+    await Promise.all(workers);
+  }
+  if (hasError) {
+    throw firstError;
+  }
+}
+
+function resolvePathPreservingTrailingSep(path: string): string {
+  if (path.length === 0 || isFullyQualifiedPath(path)) {
+    return path;
+  }
+  const resolved = resolve(path);
+  if (endsWithPlatformSep(path) && !endsWithPlatformSep(resolved)) {
+    return resolved + SEPARATOR;
+  }
+  return resolved;
+}
+
+function isFullyQualifiedPath(path: string): boolean {
+  if (!IS_WINDOWS) {
+    return isAbsolute(path);
+  }
+  if (path.length < 2) return false;
+  const c0 = path.charCodeAt(0);
+  const c1 = path.charCodeAt(1);
+  // UNC / device paths (`\\server\share`, `\\?\...`, `//server/share`)
+  if (isPlatformSepCode(c0) && isPlatformSepCode(c1)) return true;
+  // drive-qualified paths (`C:\...`, `C:/...`), excluding drive-relative `\foo`
+  return path.length >= 3 &&
+    ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) &&
+    c1 === 58 &&
+    isPlatformSepCode(path.charCodeAt(2));
+}
+
+function stripTrailingPlatformSeps(path: string): string | undefined {
+  let end = path.length;
+  while (end > 0 && isPlatformSepCode(path.charCodeAt(end - 1))) {
+    end--;
+  }
+  if (end === 0) return undefined;
+  if (IS_WINDOWS) {
+    if (end <= parse(path).root.length || isExtendedUncRoot(path, end)) {
+      return undefined;
+    }
+  }
+  return path.slice(0, end);
+}
+
+function isExtendedUncRoot(path: string, end: number): boolean {
+  if (
+    end < 8 ||
+    !isPlatformSepCode(path.charCodeAt(0)) ||
+    !isPlatformSepCode(path.charCodeAt(1)) ||
+    path.charCodeAt(2) !== 63 ||
+    !isPlatformSepCode(path.charCodeAt(3)) ||
+    !isPlatformSepCode(path.charCodeAt(7))
+  ) {
+    return false;
+  }
+  const u = path.charCodeAt(4);
+  const n = path.charCodeAt(5);
+  const c = path.charCodeAt(6);
+  if (
+    (u !== 85 && u !== 117) ||
+    (n !== 78 && n !== 110) ||
+    (c !== 67 && c !== 99)
+  ) {
+    return false;
+  }
+  let components = 0;
+  let inComponent = false;
+  for (let i = 8; i < end; i++) {
+    if (isPlatformSepCode(path.charCodeAt(i))) {
+      inComponent = false;
+    } else if (!inComponent) {
+      inComponent = true;
+      components++;
+      if (components > 2) return false;
+    }
+  }
+  return true;
+}
+
+function endsWithDotSegment(path: string): boolean {
+  let end = path.length;
+  while (end > 0 && isPlatformSepCode(path.charCodeAt(end - 1))) {
+    end--;
+  }
+  if (end === 0 || path.charCodeAt(end - 1) !== 46) return false;
+  if (end === 1 || isSegmentBoundary(path, end - 2)) return true;
+  if (path.charCodeAt(end - 2) !== 46) return false;
+  return end === 2 || isSegmentBoundary(path, end - 3);
+}
+
+function isSegmentBoundary(path: string, idx: number): boolean {
+  const code = path.charCodeAt(idx);
+  return isPlatformSepCode(code) || (IS_WINDOWS && idx === 1 && code === 58);
+}
+
+function resolvedDirPrefix(resolvedDir: string): string {
+  return endsWithPlatformSep(resolvedDir)
+    ? resolvedDir
+    : resolvedDir + SEPARATOR;
+}
+
+function endsWithPlatformSep(path: string): boolean {
+  if (path.length === 0) return false;
+  return isPlatformSepCode(path.charCodeAt(path.length - 1));
+}
+
+function isPlatformSepCode(code: number): boolean {
+  return code === 47 || (IS_WINDOWS && code === 92);
+}
+
+function createNotDirError(message: string): Error {
+  const err = new Error(message);
+  // deno-lint-ignore no-explicit-any
+  (err as any).code = "ENOTDIR";
+  return err;
+}
+
+function createInvalidArgError(message: string): Error {
+  const err = new Error(message);
+  // deno-lint-ignore no-explicit-any
+  (err as any).code = "EINVAL";
+  return err;
 }
 
 let nodeFs: typeof import("node:fs") | undefined;

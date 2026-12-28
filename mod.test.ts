@@ -30,9 +30,11 @@ test("custom inspect", () => {
 
 test("equals", () => {
   const path = new Path("src");
+  assert(path.equals(path));
   assert(path.equals(new Path("src")));
   assert(!path.equals(new Path("src2")));
   assert(path.equals(new Path("src").resolve()));
+  assert(!new Path("src").resolve().equals(new Path("src2").resolve()));
 });
 
 test("join", () => {
@@ -168,6 +170,30 @@ test("components", () => {
     // todo: is this correct?
     assertEquals(components, ["\\\\?\\testing", "this", "out"]);
   }
+
+  // windows leading backslash and UNC
+  {
+    assertEquals(Array.from(new Path("\\a\\b").components()), ["a", "b"]);
+    assertEquals(
+      Array.from(new Path("\\\\server\\share\\a\\b").components()),
+      ["\\\\server\\share", "a", "b"],
+    );
+    assertEquals(
+      Array.from(new Path("\\\\server\\share\\").components()),
+      ["\\\\server\\share"],
+    );
+    assertEquals(
+      Array.from(new Path("\\\\?\\UNC\\server\\share\\a\\b").components()),
+      ["\\\\?\\UNC\\server\\share", "a", "b"],
+    );
+    assertEquals(Array.from(new Path("/").components()), []);
+    assertEquals(Array.from(new Path("C:\\").components()), ["C:"]);
+    assertEquals(Array.from(new Path("C:\\a\\b").components()), [
+      "C:",
+      "a",
+      "b",
+    ]);
+  }
 });
 
 test("startsWith", () => {
@@ -176,6 +202,59 @@ test("startsWith", () => {
     const thisDir = new Path(".").resolve();
     assert(srcDir.startsWith(thisDir));
     assert(!thisDir.startsWith(srcDir));
+  }
+  // root and absolute vs relative
+  {
+    assert(new Path("/a/b/c").startsWith("/a/b"));
+    assert(new Path("/a/b/c").startsWith("/a/b/"));
+    assert(new Path("/a/b/c").startsWith("/"));
+    assert(new Path("/").startsWith("/"));
+    assert(!new Path("/").startsWith("/a"));
+    assert(!new Path("/example").startsWith("/exam"));
+    assert(!new Path("rel/path").startsWith("/"));
+    assert(!new Path("/a/b").startsWith("a"));
+    assert(!new Path("a/b").startsWith("/a"));
+    assert(new Path("a/b/c").startsWith("a/b"));
+    assert(!new Path("a/b").startsWith(""));
+    assert(new Path(".").startsWith(""));
+  }
+  // windows drive, UNC, and extended-length prefixes
+  {
+    assert(new Path("C:\\a\\b").startsWith("C:\\"));
+    assert(new Path("C:\\a\\b").startsWith("C:\\a"));
+    assert(!new Path("C:\\a\\b").startsWith("a"));
+    assert(!new Path("C:\\a\\b").startsWith("C:a"));
+    assert(!new Path("C:a\\b").startsWith("C:\\"));
+    assert(
+      new Path("\\\\?\\C:\\foo\\bar").startsWith("\\\\?\\C:\\foo"),
+    );
+    assert(!new Path("\\\\?\\C:\\foo\\bar").startsWith("C:\\foo"));
+    assert(
+      new Path("\\\\server\\share\\a\\b").startsWith("\\\\server\\share"),
+    );
+    assert(
+      new Path("\\\\server\\share\\a\\b").startsWith("\\\\server\\share\\a"),
+    );
+    assert(!new Path("\\\\server\\share\\a\\b").startsWith("server"));
+    assert(!new Path("\\\\server\\share\\a\\b").startsWith("\\"));
+    assert(
+      new Path("\\\\?\\UNC\\server\\share\\a\\b").startsWith(
+        "\\\\?\\UNC\\server\\share",
+      ),
+    );
+    assert(
+      new Path("\\\\?\\UNC\\server\\share\\a\\b").startsWith(
+        "\\\\?\\UNC\\server\\share\\a",
+      ),
+    );
+    assert(
+      !new Path("\\\\?\\UNC\\server\\share\\a\\b").startsWith(
+        "\\\\?\\UNC\\server",
+      ),
+    );
+    assert(
+      !new Path("\\\\?\\UNC\\server\\share\\a\\b").startsWith("\\\\?\\UNC"),
+    );
   }
 });
 
@@ -203,6 +282,47 @@ test("endsWith", () => {
     const nestedDir = new Path("src/nested").resolve();
     assert(!nestedDir.endsWith("test/src/nested"));
   }
+  // root and absolute vs relative
+  {
+    assert(!new Path("rel/path").endsWith("/"));
+    assert(!new Path("/a/b").endsWith("/"));
+    assert(new Path("/").endsWith("/"));
+    assert(!new Path("a/b").endsWith("/a/b"));
+    assert(!new Path("/x/a/b").endsWith("/a/b"));
+    assert(new Path("/a/b").endsWith("/a/b"));
+    assert(!new Path("/a/b/example").endsWith("ple"));
+  }
+  // windows drive, UNC, and extended-length prefixes
+  {
+    assert(new Path("C:\\a\\b").endsWith("a\\b"));
+    assert(new Path("C:\\a\\b").endsWith("C:\\a\\b"));
+    assert(!new Path("C:\\a\\b").endsWith("C:\\"));
+    assert(new Path("C:\\").endsWith("C:\\"));
+    assert(!new Path("\\\\?\\C:\\foo\\bar").endsWith("?\\C:\\foo\\bar"));
+    assert(new Path("\\\\?\\C:\\foo\\bar").endsWith("foo\\bar"));
+    assert(
+      new Path("\\\\?\\C:\\foo\\bar").endsWith("\\\\?\\C:\\foo\\bar"),
+    );
+    assert(new Path("\\\\server\\share\\a\\b").endsWith("a\\b"));
+    assert(!new Path("\\\\server\\share\\a\\b").endsWith("share\\a\\b"));
+    assert(
+      new Path("\\\\server\\share\\a\\b").endsWith("\\\\server\\share\\a\\b"),
+    );
+    assert(new Path("\\\\?\\UNC\\server\\share\\a\\b").endsWith("a\\b"));
+    assert(
+      !new Path("\\\\?\\UNC\\server\\share\\a\\b").endsWith("share\\a\\b"),
+    );
+    assert(
+      !new Path("\\\\?\\UNC\\server\\share\\a\\b").endsWith(
+        "server\\share\\a\\b",
+      ),
+    );
+    assert(
+      new Path("\\\\?\\UNC\\server\\share\\a\\b").endsWith(
+        "\\\\?\\UNC\\server\\share\\a\\b",
+      ),
+    );
+  }
 });
 
 test("resolve", () => {
@@ -222,6 +342,68 @@ test("known resolved", () => {
 
   // should be the same object since the existing path was resolved
   assert(newPath === newPath.resolve());
+
+  // cloning, joining simple segments, normalizing, and parent preserve resolved status
+  const cloned = new Path(srcDir);
+  assert(cloned === cloned.resolve());
+  const singleJoined = srcDir.join("a");
+  assert(singleJoined === singleJoined.resolve());
+  assertEquals(singleJoined.toString(), stdPath.join(srcDir.toString(), "a"));
+  const joined = srcDir.join("a", "b.txt");
+  assert(joined === joined.resolve());
+  assertEquals(
+    joined.toString(),
+    stdPath.join(srcDir.toString(), "a", "b.txt"),
+  );
+  assert(joined === joined.normalize());
+  const parent = joined.parent()!;
+  assert(parent === parent.resolve());
+
+  // joining onto a root path doesn't double separators
+  const root = Array.from(srcDir.ancestors()).at(-1)!;
+  const fromRootSingle = root.join("a");
+  assert(fromRootSingle === fromRootSingle.resolve());
+  assertEquals(fromRootSingle.toString(), stdPath.join(root.toString(), "a"));
+  const fromRootMulti = root.join("a", "b");
+  assert(fromRootMulti === fromRootMulti.resolve());
+  assertEquals(
+    fromRootMulti.toString(),
+    stdPath.join(root.toString(), "a", "b"),
+  );
+
+  // non-simple join segments still normalize properly and validate types
+  assertEquals(
+    joined.join("..", "c.txt").toString(),
+    stdPath.join(srcDir.toString(), "a", "c.txt"),
+  );
+  assertEquals(
+    srcDir.join("", ".", "x").toString(),
+    stdPath.join(srcDir.toString(), "x"),
+  );
+  assertEquals(srcDir.join(), srcDir);
+  assertThrows(
+    () => srcDir.join(123 as unknown as string),
+    TypeError,
+  );
+});
+
+test("constructor edge cases", () => {
+  const upperUrl = "FILE" + import.meta.url.slice(4);
+  assertEquals(new Path(upperUrl).toString(), fileURLToPath(import.meta.url));
+  assertEquals(
+    new Path(new URL(import.meta.url)).toString(),
+    fileURLToPath(import.meta.url),
+  );
+  assertThrows(
+    () => new Path(Symbol("bad") as unknown as string),
+    Error,
+    "Invalid path argument:",
+  );
+  assertThrows(
+    () => new Path(Object.create(null) as unknown as string),
+    Error,
+    "Invalid path argument:",
+  );
 });
 
 test("stat", async () => {
@@ -307,6 +489,39 @@ test("withExtname", () => {
   path = path.withExtname("txt");
   assertEquals(path.basename(), "other.txt");
   assertEquals(path.extname(), ".txt");
+
+  // trailing slashes
+  const sep = stdPath.sep;
+  assertEquals(
+    new Path(`${sep}a${sep}b${sep}foo.txt${sep}`).withExtname("md").toString(),
+    `${sep}a${sep}b${sep}foo.md`,
+  );
+  assertEquals(
+    new Path(`${sep}a${sep}b${sep}foo${sep}`).withExtname("txt").toString(),
+    `${sep}a${sep}b${sep}foo.txt`,
+  );
+  assertEquals(
+    new Path(`${sep}a${sep}b${sep}foo.txt${sep}${sep}`).withExtname("")
+      .toString(),
+    `${sep}a${sep}b${sep}foo`,
+  );
+  assertEquals(
+    new Path(sep).withExtname("txt").toString(),
+    `${sep}.txt`,
+  );
+  assertEquals(
+    new Path(`${sep}${sep}${sep}`).withExtname("txt").toString(),
+    `${sep}.txt`,
+  );
+  assertEquals(
+    new Path(`${sep}.hidden${sep}`).withExtname("txt").toString(),
+    `${sep}.hidden.txt`,
+  );
+  assertEquals(
+    new Path(`${sep}.hidden.txt${sep}`).withExtname("md").toString(),
+    `${sep}.hidden.md`,
+  );
+  assertEquals(new Path("").withExtname("txt").toString(), ".txt");
 });
 
 test("withBasename", () => {
@@ -317,6 +532,30 @@ test("withBasename", () => {
   assertEquals(path.basename(), "test");
   path = path.withBasename("other.asdf");
   assertEquals(path.basename(), "other.asdf");
+
+  // trailing slashes
+  const sep = stdPath.sep;
+  assertEquals(
+    new Path(`${sep}a${sep}b${sep}foo${sep}`).withBasename("bar").toString(),
+    `${sep}a${sep}b${sep}bar`,
+  );
+  assertEquals(
+    new Path(`a${sep}b${sep}${sep}`).withBasename("c").toString(),
+    `a${sep}c`,
+  );
+  assertEquals(
+    new Path(sep).withBasename("bar").toString(),
+    `${sep}bar`,
+  );
+  assertEquals(
+    new Path(`${sep}${sep}${sep}`).withBasename("bar").toString(),
+    `${sep}bar`,
+  );
+  assertEquals(
+    new Path(`${sep}.hidden${sep}`).withBasename("other").toString(),
+    `${sep}other`,
+  );
+  assertEquals(new Path("").withBasename("bar").toString(), "bar");
 });
 
 test("relative", () => {
@@ -347,14 +586,12 @@ test("realpath", async () => {
     file = file.realPathSync();
     const symlink = new Path("other");
     symlink.symlinkToSync(file, { kind: "absolute" });
-    assertEquals(
-      (await symlink.realPath()).toString(),
-      file.toString(),
-    );
-    assertEquals(
-      symlink.realPathSync().toString(),
-      file.toString(),
-    );
+    const realAsync = await symlink.realPath();
+    assertEquals(realAsync.toString(), file.toString());
+    assert(realAsync === realAsync.resolve());
+    const realSync = symlink.realPathSync();
+    assertEquals(realSync.toString(), file.toString());
+    assert(realSync === realSync.resolve());
   });
 });
 
@@ -1011,11 +1248,24 @@ test("instanceof check", () => {
   class OtherPath {
     // should match because of this
     private static instanceofSymbol = Symbol.for("@david/path.Path");
+    #p: string;
+
+    constructor(p = "src") {
+      this.#p = p;
+    }
 
     // deno-lint-ignore no-explicit-any
     static [Symbol.hasInstance](instance: any) {
       return instance?.constructor?.instanceofSymbol ===
         OtherPath.instanceofSymbol;
+    }
+
+    toString() {
+      return this.#p;
+    }
+
+    resolve() {
+      return new OtherPath(stdPath.resolve(this.#p));
     }
   }
 
@@ -1023,6 +1273,15 @@ test("instanceof check", () => {
   assert(!(new URL("https://example.com") instanceof Path));
   assert(new OtherPath() instanceof Path);
   assert(new Path("test") instanceof OtherPath);
+
+  // cross-version Path interop
+  const other = new OtherPath("src/a") as unknown as Path;
+  assertEquals(new Path(other).toString(), "src/a");
+  assert(new Path("src/a").equals(other));
+  assert(new Path("src/a").resolve().equals(other));
+  assert(!new Path("src/b").equals(other));
+  assert(new Path("src/a/b").startsWith(other));
+  assert(new Path("x/src/a").endsWith(other));
 });
 
 test("toFileUrl", () => {

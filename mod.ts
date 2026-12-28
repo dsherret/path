@@ -8,6 +8,7 @@ import {
   normalize,
   relative,
   resolve,
+  SEPARATOR,
   toFileUrl,
 } from "@std/path";
 import * as _fs from "./_fs.ts";
@@ -78,28 +79,33 @@ export class Path {
 
   /** Creates a new path from the provided string, URL, or another Path. */
   constructor(path: PathLike) {
-    if (path instanceof URL) {
-      this.#path = fromFileUrl(path);
+    if (typeof path === "string") {
+      this.#path = isFileUrl(path) ? fromFileUrl(path) : path;
     } else if (path instanceof Path) {
-      this.#path = path.toString();
-    } else if (typeof path === "string") {
-      if (path.startsWith("file://")) {
-        this.#path = fromFileUrl(path);
+      if (#knownResolved in path) {
+        this.#path = path.#path;
+        this.#knownResolved = path.#knownResolved;
       } else {
-        this.#path = path;
+        // cross-version Path matched via Symbol.hasInstance
+        this.#path = (path as Path).toString();
       }
+    } else if (path instanceof URL) {
+      this.#path = fromFileUrl(path);
     } else {
       throw new Error(
-        `Invalid path argument: ${path}\n\nProvide a URL, string, or another Path.`,
+        `Invalid path argument: ${
+          formatInvalidArg(path)
+        }\n\nProvide a URL, string, or another Path.`,
       );
     }
   }
 
   /** @internal */
   static [Symbol.hasInstance](instance: unknown): boolean {
-    // this should never change because it should work accross versions
-    return (instance?.constructor as typeof Path)?.instanceofSymbol ===
-      Path.instanceofSymbol;
+    // this should never change because it should work across versions
+    return typeof instance === "object" && instance !== null &&
+      (instance.constructor as typeof Path)?.instanceofSymbol ===
+        Path.instanceofSymbol;
   }
 
   /** @internal */
@@ -119,13 +125,29 @@ export class Path {
 
   /** Resolves the path and gets the file URL. */
   toFileUrl(): URL {
-    const resolvedPath = this.resolve();
-    return toFileUrl(resolvedPath.toString());
+    return toFileUrl(this.resolve().#path);
   }
 
   /** If this path reference is the same as another one. */
   equals(otherPath: Path): boolean {
-    return this.resolve().toString() === otherPath.resolve().toString();
+    if (this === otherPath) {
+      return true;
+    }
+    if (#path in otherPath) {
+      if (this.#path === otherPath.#path) {
+        return true;
+      }
+      if (this.#knownResolved && otherPath.#knownResolved) {
+        return false;
+      }
+      return this.resolve().#path === otherPath.resolve().#path;
+    }
+    const crossVersion = otherPath as Path;
+    const otherStr = crossVersion.toString();
+    if (this.#path === otherStr) {
+      return true;
+    }
+    return this.resolve().#path === crossVersion.resolve().toString();
   }
 
   /** Follows symlinks and gets if this path is a directory. */
@@ -155,6 +177,43 @@ export class Path {
 
   /** Joins the provided path segments onto this path. */
   join(...pathSegments: string[]): Path {
+    if (this.#knownResolved) {
+      const len = pathSegments.length;
+      if (len === 1) {
+        const seg = pathSegments[0];
+        if (isSimpleSegment(seg)) {
+          const base = this.#path;
+          return Path.#fromResolved(
+            isPlatformSeparator(base.charCodeAt(base.length - 1))
+              ? base + seg
+              : base + SEPARATOR + seg,
+          );
+        }
+      } else if (len === 0) {
+        return this;
+      } else {
+        let allSimple = true;
+        for (let i = 0; i < len; i++) {
+          if (!isSimpleSegment(pathSegments[i])) {
+            allSimple = false;
+            break;
+          }
+        }
+        if (allSimple) {
+          let joined = this.#path;
+          const needsLeadingSep = !isPlatformSeparator(
+            joined.charCodeAt(joined.length - 1),
+          );
+          for (let i = 0; i < len; i++) {
+            if (i > 0 || needsLeadingSep) {
+              joined += SEPARATOR;
+            }
+            joined += pathSegments[i];
+          }
+          return Path.#fromResolved(joined);
+        }
+      }
+    }
     return new Path(join(this.#path, ...pathSegments));
   }
 
@@ -169,9 +228,7 @@ export class Path {
       this.#knownResolved = true;
       return this;
     } else {
-      const pathRef = new Path(resolvedPath);
-      pathRef.#knownResolved = true;
-      return pathRef;
+      return Path.#fromResolved(resolvedPath);
     }
   }
 
@@ -181,7 +238,11 @@ export class Path {
    * A `'..'` at the top-level will be preserved, and an empty path is canonically `'.'`.
    */
   normalize(): Path {
-    return new Path(normalize(this.#path));
+    if (this.#knownResolved) {
+      return this;
+    }
+    const normalized = normalize(this.#path);
+    return normalized === this.#path ? this : new Path(normalized);
   }
 
   /** Resolves the file info of this path following symlinks. */
@@ -260,81 +321,25 @@ export class Path {
 
   /** Iterates over the components of a path. */
   *components(): Generator<string> {
-    const path = this.normalize();
-    let last_index = 0;
-
-    // yield the prefix
-    if (path.#path.startsWith("\\\\?\\")) {
-      last_index = nextSlash(path.#path, 4);
-      if (last_index === -1) {
-        yield path.#path;
-        return;
-      } else {
-        yield path.#path.substring(0, last_index);
-        last_index += 1; // move past next slash
-      }
-    } else if (path.#path.startsWith("/")) {
-      // move past the initial slash
-      last_index += 1;
+    const p = this.#knownResolved ? this.#path : normalize(this.#path);
+    const rootKind = getRootKind(p);
+    const prefixEnd = getPrefixEnd(p, rootKind);
+    if (rootKind === ROOT_PREFIX) {
+      yield p.substring(0, prefixEnd);
     }
+    let lastIndex = getBodyStart(p, rootKind, prefixEnd);
+    const bodyEnd = getBodyEnd(p, lastIndex);
 
-    while (true) {
-      const index = nextSlash(path.#path, last_index);
+    while (lastIndex < bodyEnd) {
+      const index = nextSlash(p, lastIndex, bodyEnd);
       if (index < 0) {
-        const part = path.#path.substring(last_index);
-        if (part.length > 0) {
-          yield part;
-        }
+        yield p.substring(lastIndex, bodyEnd);
         return;
       }
-      yield path.#path.substring(last_index, index);
-      last_index = index + 1;
-    }
-
-    function nextSlash(path: string, start: number) {
-      for (let i = start; i < path.length; i++) {
-        const c = path.charCodeAt(i);
-        if (c === 47 || c === 92) {
-          return i;
-        }
+      if (index > lastIndex) {
+        yield p.substring(lastIndex, index);
       }
-      return -1;
-    }
-  }
-
-  // This is private because this doesn't handle stuff like `\\?\` at the start
-  // so it's only used internally with #endsWith for perf. API consumers should
-  // use .components()
-  *#rcomponents(): Generator<string> {
-    const path = this.normalize();
-    let last_index = undefined;
-    while (last_index == null || last_index > 0) {
-      const index = nextSlash(
-        path.#path,
-        last_index == null ? undefined : last_index - 1,
-      );
-      if (index < 0) {
-        const part = path.#path.substring(0, last_index);
-        if (part.length > 0) {
-          yield part;
-        }
-        return;
-      }
-      const part = path.#path.substring(index + 1, last_index);
-      if (last_index != null || part.length > 0) {
-        yield part;
-      }
-      last_index = index;
-    }
-
-    function nextSlash(path: string, start: number | undefined) {
-      for (let i = start ?? path.length - 1; i >= 0; i--) {
-        const c = path.charCodeAt(i);
-        if (c === 47 || c === 92) {
-          return i;
-        }
-      }
-      return -1;
+      lastIndex = index + 1;
     }
   }
 
@@ -344,21 +349,13 @@ export class Path {
    *
    * ```
    * assert(new Path("/a/b/c").startsWith("/a/b"));
-   * assert(!new Path("/example").endsWith("/exam"));
+   * assert(!new Path("/example").startsWith("/exam"));
    * ```
    */
-  startsWith(path: Path | URL | string): boolean {
-    const startsWithComponents = ensurePath(path).components();
-    for (const component of this.components()) {
-      const next = startsWithComponents.next();
-      if (next.done) {
-        return true;
-      }
-      if (next.value !== component) {
-        return false;
-      }
-    }
-    return startsWithComponents.next().done ?? true;
+  startsWith(path: PathLike): boolean {
+    const a = this.#knownResolved ? this.#path : normalize(this.#path);
+    const b = Path.#toNormalizedString(path);
+    return normalizedStartsWith(a, b);
   }
 
   /** Gets if the provided path ends with the specified Path, URL, or string.
@@ -370,28 +367,20 @@ export class Path {
    * assert(!new Path("/a/b/example").endsWith("ple"));
    * ```
    */
-  endsWith(path: Path | URL | string): boolean {
-    const endsWithComponents = ensurePath(path).#rcomponents();
-    for (const component of this.#rcomponents()) {
-      const next = endsWithComponents.next();
-      if (next.done) {
-        return true;
-      }
-      if (next.value !== component) {
-        return false;
-      }
-    }
-    return endsWithComponents.next().done ?? true;
+  endsWith(path: PathLike): boolean {
+    const a = this.#knownResolved ? this.#path : normalize(this.#path);
+    const b = Path.#toNormalizedString(path);
+    return normalizedEndsWith(a, b);
   }
 
   /** Gets the parent directory or returns undefined if the parent is the root directory. */
   parent(): Path | undefined {
     const resolvedPath = this.resolve();
-    const dirname = resolvedPath.dirname();
-    if (dirname === resolvedPath.#path) {
+    const dir = resolvedPath.dirname();
+    if (dir === resolvedPath.#path) {
       return undefined;
     } else {
-      return new Path(dirname);
+      return Path.#fromResolved(dir);
     }
   }
 
@@ -420,18 +409,41 @@ export class Path {
     if (!hasLeadingPeriod && ext.length !== 0) {
       ext = "." + ext;
     }
+    const raw = this.#path;
+    let trimmedEnd = raw.length;
+    if (
+      trimmedEnd > 0 && isPlatformSeparator(raw.charCodeAt(trimmedEnd - 1))
+    ) {
+      const base = this.basename();
+      if (base.length > 0) {
+        trimmedEnd = isPlatformSeparator(base.charCodeAt(0))
+          ? trimTrailingSeparatorsEnd(raw) + 1
+          : trimTrailingSeparatorsEnd(raw);
+      }
+    }
     return new Path(
-      this.#path.substring(0, this.#path.length - (currentExt?.length ?? 0)) +
-        ext,
+      raw.substring(0, trimmedEnd - (currentExt?.length ?? 0)) + ext,
     );
   }
 
   /** Gets a new path reference with the provided file or directory name. */
   withBasename(basename: string): Path {
     const currentBaseName = this.basename();
+    const raw = this.#path;
+    if (
+      currentBaseName.length > 0 &&
+      isPlatformSeparator(currentBaseName.charCodeAt(0))
+    ) {
+      // root path (e.g. "/" or "C:\"): preserve the root separator
+      const prefixEnd = trimTrailingSeparatorsEnd(raw);
+      return new Path(raw.substring(0, prefixEnd + 1) + basename);
+    }
+    const trimmedEnd = currentBaseName.length > 0 &&
+        isPlatformSeparator(raw.charCodeAt(raw.length - 1))
+      ? trimTrailingSeparatorsEnd(raw)
+      : raw.length;
     return new Path(
-      this.#path.substring(0, this.#path.length - currentBaseName.length) +
-        basename,
+      raw.substring(0, trimmedEnd - currentBaseName.length) + basename,
     );
   }
 
@@ -453,12 +465,12 @@ export class Path {
 
   /** Resolves to the absolute normalized path, with symbolic links resolved. */
   realPath(): Promise<Path> {
-    return _fs.realPath(this.#path).then((path) => new Path(path));
+    return _fs.realPath(this.#path).then((path) => Path.#fromResolved(path));
   }
 
   /** Synchronously resolves to the absolute normalized path, with symbolic links resolved. */
   realPathSync(): Path {
-    return new Path(_fs.realPathSync(this.#path));
+    return Path.#fromResolved(_fs.realPathSync(this.#path));
   }
 
   /** Creates a directory at this path.
@@ -1140,13 +1152,13 @@ export class Path {
    * The directory itself is not deleted.
    */
   async emptyDir(): Promise<this> {
-    await _fs.emptyDir(this.toString());
+    await _fs.emptyDir(this.#path);
     return this;
   }
 
   /** Synchronous version of `emptyDir()` */
   emptyDirSync(): this {
-    _fs.emptyDirSync(this.toString());
+    _fs.emptyDirSync(this.#path);
     return this;
   }
 
@@ -1154,7 +1166,7 @@ export class Path {
    * If the directory structure does not exist, it is created. Like mkdir -p.
    */
   async ensureDir(): Promise<this> {
-    await _fs.ensureDir(this.toString());
+    await _fs.ensureDir(this.#path);
     return this;
   }
 
@@ -1162,7 +1174,7 @@ export class Path {
    * If the directory structure does not exist, it is created. Like mkdir -p.
    */
   ensureDirSync(): this {
-    _fs.ensureDirSync(this.toString());
+    _fs.ensureDirSync(this.#path);
     return this;
   }
 
@@ -1173,7 +1185,7 @@ export class Path {
    * it is NOTMODIFIED.
    */
   async ensureFile(): Promise<this> {
-    await _fs.ensureFile(this.toString());
+    await _fs.ensureFile(this.#path);
     return this;
   }
 
@@ -1184,7 +1196,7 @@ export class Path {
    * it is NOTMODIFIED.
    */
   ensureFileSync(): this {
-    _fs.ensureFileSync(this.toString());
+    _fs.ensureFileSync(this.#path);
     return this;
   }
 
@@ -1335,9 +1347,37 @@ export class Path {
     }
     return this;
   }
+
+  static #fromResolved(path: string): Path {
+    const pathRef = new Path(path);
+    pathRef.#knownResolved = true;
+    return pathRef;
+  }
+
+  static #toNormalizedString(path: PathLike): string {
+    if (typeof path === "string") {
+      return normalize(isFileUrl(path) ? fromFileUrl(path) : path);
+    } else if (path instanceof Path) {
+      if (#knownResolved in path) {
+        return path.#knownResolved ? path.#path : normalize(path.#path);
+      }
+      return normalize((path as Path).toString());
+    } else if (path instanceof URL) {
+      return normalize(fromFileUrl(path));
+    } else {
+      throw new Error(
+        `Invalid path argument: ${
+          formatInvalidArg(path)
+        }\n\nProvide a URL, string, or another Path.`,
+      );
+    }
+  }
 }
 
-function ensurePath(path: PathLike) {
+function ensurePath(path: PathLike): Path {
+  if (typeof path === "string") {
+    return new Path(path);
+  }
   return path instanceof Path ? path : new Path(path);
 }
 
@@ -1512,4 +1552,251 @@ function* splitLines(text: string): Generator<string> {
     // a final line ending does not produce a trailing blank line
     if (start === text.length) return;
   }
+}
+
+const IS_WINDOWS_PATH = SEPARATOR === "\\";
+const ROOT_NONE = 0;
+const ROOT_SLASH = 1;
+const ROOT_PREFIX = 2;
+
+function normalizedStartsWith(a: string, b: string): boolean {
+  const aKind = getRootKind(a);
+  const bKind = getRootKind(b);
+  if (aKind !== bKind) return false;
+
+  const aPrefixEnd = getPrefixEnd(a, aKind);
+  const bPrefixEnd = getPrefixEnd(b, bKind);
+  if (
+    aKind === ROOT_PREFIX &&
+    !eqPathRange(a, 0, aPrefixEnd, b, 0, bPrefixEnd)
+  ) {
+    return false;
+  }
+
+  const aBodyStart = getBodyStart(a, aKind, aPrefixEnd);
+  const bBodyStart = getBodyStart(b, bKind, bPrefixEnd);
+  const aBodyEnd = getBodyEnd(a, aBodyStart);
+  const bBodyEnd = getBodyEnd(b, bBodyStart);
+  if (bBodyStart === bBodyEnd) {
+    return true;
+  }
+
+  let ai = aBodyStart;
+  let bi = bBodyStart;
+  while (bi < bBodyEnd) {
+    if (ai >= aBodyEnd) return false;
+    const ac = a.charCodeAt(ai);
+    const bc = b.charCodeAt(bi);
+    if (isAnySlash(ac) && isAnySlash(bc)) {
+      while (ai < aBodyEnd && isAnySlash(a.charCodeAt(ai))) ai++;
+      while (bi < bBodyEnd && isAnySlash(b.charCodeAt(bi))) bi++;
+    } else if (ac === bc) {
+      ai++;
+      bi++;
+    } else {
+      return false;
+    }
+  }
+  return ai === aBodyEnd || isAnySlash(a.charCodeAt(ai));
+}
+
+function normalizedEndsWith(a: string, b: string): boolean {
+  const aKind = getRootKind(a);
+  const bKind = getRootKind(b);
+  const aPrefixEnd = getPrefixEnd(a, aKind);
+  const bPrefixEnd = getPrefixEnd(b, bKind);
+  const aBodyStart = getBodyStart(a, aKind, aPrefixEnd);
+  const bBodyStart = getBodyStart(b, bKind, bPrefixEnd);
+  const aBodyEnd = getBodyEnd(a, aBodyStart);
+  const bBodyEnd = getBodyEnd(b, bBodyStart);
+
+  if (bKind !== ROOT_NONE) {
+    if (aKind !== bKind) return false;
+    if (
+      bKind === ROOT_PREFIX &&
+      !eqPathRange(a, 0, aPrefixEnd, b, 0, bPrefixEnd)
+    ) {
+      return false;
+    }
+    return eqPathRange(a, aBodyStart, aBodyEnd, b, bBodyStart, bBodyEnd);
+  }
+
+  let ai = aBodyEnd - 1;
+  let bi = bBodyEnd - 1;
+  while (bi >= bBodyStart) {
+    if (ai < aBodyStart) return false;
+    const ac = a.charCodeAt(ai);
+    const bc = b.charCodeAt(bi);
+    if (isAnySlash(ac) && isAnySlash(bc)) {
+      while (ai >= aBodyStart && isAnySlash(a.charCodeAt(ai))) ai--;
+      while (bi >= bBodyStart && isAnySlash(b.charCodeAt(bi))) bi--;
+    } else if (ac === bc) {
+      ai--;
+      bi--;
+    } else {
+      return false;
+    }
+  }
+  return ai < aBodyStart || isAnySlash(a.charCodeAt(ai));
+}
+
+function isFileUrl(path: string): boolean {
+  if (path.length < 7) return false;
+  const c0 = path.charCodeAt(0);
+  if (c0 !== 102 && c0 !== 70) return false;
+  return path.charCodeAt(4) === 58 &&
+    path.charCodeAt(5) === 47 &&
+    path.charCodeAt(6) === 47 &&
+    (path.charCodeAt(1) | 32) === 105 &&
+    (path.charCodeAt(2) | 32) === 108 &&
+    (path.charCodeAt(3) | 32) === 101;
+}
+
+function formatInvalidArg(value: unknown): string {
+  try {
+    return String(value);
+  } catch {
+    return Object.prototype.toString.call(value);
+  }
+}
+
+function isSimpleSegment(seg: string): boolean {
+  if (typeof seg !== "string" || seg.length === 0) return false;
+  if (seg === "." || seg === "..") return false;
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg.charCodeAt(i);
+    if (c === 47 || c === 92 || (IS_WINDOWS_PATH && c === 58)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function trimTrailingSeparatorsEnd(p: string): number {
+  let end = p.length;
+  while (end > 0 && isPlatformSeparator(p.charCodeAt(end - 1))) {
+    end--;
+  }
+  return end;
+}
+
+function getRootKind(p: string): number {
+  if (p.length === 0) return ROOT_NONE;
+  const c0 = p.charCodeAt(0);
+  if (c0 === 92 && p.length >= 2 && p.charCodeAt(1) === 92) {
+    return p.length > 2 && !isAnySlash(p.charCodeAt(2))
+      ? ROOT_PREFIX
+      : ROOT_SLASH;
+  }
+  if (isAnySlash(c0)) {
+    return ROOT_SLASH;
+  }
+  if (
+    p.length >= 3 && isAsciiLetter(c0) && p.charCodeAt(1) === 58 &&
+    isAnySlash(p.charCodeAt(2))
+  ) {
+    return ROOT_PREFIX;
+  }
+  return ROOT_NONE;
+}
+
+function getPrefixEnd(p: string, rootKind: number): number {
+  if (rootKind !== ROOT_PREFIX) return 0;
+  if (
+    p.length >= 4 && p.charCodeAt(0) === 92 && p.charCodeAt(1) === 92 &&
+    p.charCodeAt(2) === 63 && p.charCodeAt(3) === 92
+  ) {
+    if (
+      p.length > 8 &&
+      (p.charCodeAt(4) | 32) === 117 &&
+      (p.charCodeAt(5) | 32) === 110 &&
+      (p.charCodeAt(6) | 32) === 99 &&
+      isAnySlash(p.charCodeAt(7)) &&
+      !isAnySlash(p.charCodeAt(8))
+    ) {
+      return scanUncPrefixEnd(p, 8);
+    }
+    const end = nextSlash(p, 4);
+    return end === -1 ? p.length : end;
+  }
+  if (p.charCodeAt(0) === 92 && p.charCodeAt(1) === 92) {
+    return scanUncPrefixEnd(p, 2);
+  }
+  return 2;
+}
+
+function scanUncPrefixEnd(p: string, start: number): number {
+  const serverEnd = nextSlash(p, start);
+  if (serverEnd === -1) return p.length;
+  if (serverEnd + 1 >= p.length || isAnySlash(p.charCodeAt(serverEnd + 1))) {
+    return serverEnd;
+  }
+  const shareEnd = nextSlash(p, serverEnd + 1);
+  return shareEnd === -1 ? p.length : shareEnd;
+}
+
+function getBodyStart(p: string, rootKind: number, prefixEnd: number): number {
+  let i = rootKind === ROOT_PREFIX ? prefixEnd : 0;
+  if (rootKind !== ROOT_NONE) {
+    while (i < p.length && isAnySlash(p.charCodeAt(i))) {
+      i++;
+    }
+  }
+  return i;
+}
+
+function getBodyEnd(p: string, bodyStart: number): number {
+  let end = p.length;
+  while (end > bodyStart && isAnySlash(p.charCodeAt(end - 1))) {
+    end--;
+  }
+  return end;
+}
+
+function eqPathRange(
+  a: string,
+  aStart: number,
+  aEnd: number,
+  b: string,
+  bStart: number,
+  bEnd: number,
+): boolean {
+  let ai = aStart;
+  let bi = bStart;
+  while (ai < aEnd && bi < bEnd) {
+    const ac = a.charCodeAt(ai);
+    const bc = b.charCodeAt(bi);
+    if (isAnySlash(ac) && isAnySlash(bc)) {
+      while (ai < aEnd && isAnySlash(a.charCodeAt(ai))) ai++;
+      while (bi < bEnd && isAnySlash(b.charCodeAt(bi))) bi++;
+    } else if (ac === bc) {
+      ai++;
+      bi++;
+    } else {
+      return false;
+    }
+  }
+  return ai === aEnd && bi === bEnd;
+}
+
+function nextSlash(path: string, start: number, end = path.length): number {
+  for (let i = start; i < end; i++) {
+    if (isAnySlash(path.charCodeAt(i))) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function isAnySlash(c: number): boolean {
+  return c === 47 || c === 92;
+}
+
+function isPlatformSeparator(c: number): boolean {
+  return IS_WINDOWS_PATH ? (c === 47 || c === 92) : c === 47;
+}
+
+function isAsciiLetter(c: number): boolean {
+  const lower = c | 32;
+  return lower >= 97 && lower <= 122;
 }

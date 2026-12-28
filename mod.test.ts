@@ -1997,6 +1997,17 @@ test("copy", async () => {
     const dirLink = tempDir.join("dir-link");
     dirLink.symlinkToSync(dir, { kind: "absolute" });
     await assertRejects(
+      () => dir.copy(dirLink, { overwrite: true }),
+      Error,
+      "to itself",
+    );
+    assertThrows(
+      () => dir.copySync(dirLink, { overwrite: true }),
+      Error,
+      "to itself",
+    );
+    assert(dirLink.isSymlinkSync());
+    await assertRejects(
       () => dir.copy(dirLink.join("sub")),
       Error,
       "into a subdirectory of itself",
@@ -2007,6 +2018,21 @@ test("copy", async () => {
       "into a subdirectory of itself",
     );
     assert(!dir.join("sub").existsSync());
+
+    const nestedSub = dir.join("nested").mkdirSync();
+    const dirSubLink = tempDir.join("dir-sub-link");
+    dirSubLink.symlinkToSync(nestedSub, { kind: "absolute" });
+    await assertRejects(
+      () => dir.copy(dirSubLink, { overwrite: true }),
+      Error,
+      "into a subdirectory of itself",
+    );
+    assertThrows(
+      () => dir.copySync(dirSubLink, { overwrite: true }),
+      Error,
+      "into a subdirectory of itself",
+    );
+    assert(dirSubLink.isSymlinkSync());
 
     // self-copying symlinks onto themselves rejects without destroying the link
     const selfFileLink = tempDir.join("self-file-link");
@@ -2086,6 +2112,33 @@ test("copy", async () => {
       Error,
       "to itself",
     );
+    const unnormSubLink =
+      `${tempDir.toString()}${stdPath.sep}missing${stdPath.sep}..${stdPath.sep}dir-sub-link`;
+    await assertRejects(
+      () => dir.copy(unnormSubLink, { overwrite: true }),
+      Error,
+      "into a subdirectory of itself",
+    );
+    assertThrows(
+      () => dir.copySync(unnormSubLink, { overwrite: true }),
+      Error,
+      "into a subdirectory of itself",
+    );
+    await assertRejects(
+      () =>
+        dir.copy(`${dirLink.toString()}${stdPath.sep}`, { overwrite: true }),
+      Error,
+      "to itself",
+    );
+    assertThrows(
+      () =>
+        dir.copySync(`${dirLink.toString()}${stdPath.sep}`, {
+          overwrite: true,
+        }),
+      Error,
+      "to itself",
+    );
+    assert(dirLink.isSymlinkSync());
     assertEquals(dir.join("a.txt").readTextSync(), "a");
 
     // nested hardlink / symlink to dest file under overwrite does not truncate
@@ -2222,6 +2275,252 @@ test("copy", async () => {
     await file.copy(brokenDest, { overwrite: true });
     assert(!brokenDest.isSymlinkSync());
     assertEquals(brokenDest.readTextSync(), "keep");
+
+    // copying a directory over an unrelated, broken, or cyclic destination symlink replaces the link
+    const unrelatedDirLinkAsync = tempDir.join("unrelated-dir-link-async");
+    unrelatedDirLinkAsync.symlinkToSync(shared, { kind: "absolute" });
+    await assertRejects(
+      () => dir.copy(unrelatedDirLinkAsync),
+      Error,
+      "already exists",
+    );
+    assertThrows(
+      () => dir.copySync(unrelatedDirLinkAsync),
+      Error,
+      "already exists",
+    );
+    assert(unrelatedDirLinkAsync.isSymlinkSync());
+    await dir.copy(unrelatedDirLinkAsync, { overwrite: true });
+    assert(!unrelatedDirLinkAsync.isSymlinkSync());
+    assertEquals(unrelatedDirLinkAsync.join("a.txt").readTextSync(), "a");
+    assert(!shared.join("a.txt").existsSync());
+    assertEquals(shared.join("x.txt").readTextSync(), "shared-data");
+
+    const unrelatedDirLinkSync = tempDir.join("unrelated-dir-link-sync");
+    unrelatedDirLinkSync.symlinkToSync(shared, { kind: "absolute" });
+    dir.copySync(unrelatedDirLinkSync, { overwrite: true });
+    assert(!unrelatedDirLinkSync.isSymlinkSync());
+    assertEquals(unrelatedDirLinkSync.join("a.txt").readTextSync(), "a");
+    assert(!shared.join("a.txt").existsSync());
+
+    // trailing separator on unrelated destination symlink replaces the link without mutating its target
+    const trailingUnrelatedAsync = tempDir.join("trailing-unrelated-async");
+    trailingUnrelatedAsync.symlinkToSync(shared, { kind: "absolute" });
+    await dir.copy(`${trailingUnrelatedAsync.toString()}${stdPath.sep}`, {
+      overwrite: true,
+    });
+    assert(!trailingUnrelatedAsync.isSymlinkSync());
+    assertEquals(trailingUnrelatedAsync.join("a.txt").readTextSync(), "a");
+    assert(!shared.join("a.txt").existsSync());
+
+    const trailingUnrelatedSync = tempDir.join("trailing-unrelated-sync");
+    trailingUnrelatedSync.symlinkToSync(shared, { kind: "absolute" });
+    dir.copySync(`${trailingUnrelatedSync.toString()}${stdPath.sep}`, {
+      overwrite: true,
+    });
+    assert(!trailingUnrelatedSync.isSymlinkSync());
+    assertEquals(trailingUnrelatedSync.join("a.txt").readTextSync(), "a");
+    assert(!shared.join("a.txt").existsSync());
+
+    const brokenDirDest = tempDir.join("broken-dir-dest");
+    brokenDirDest.symlinkToSync("no-such-dir", { type: "dir" });
+    await assertRejects(() => dir.copy(brokenDirDest), Error, "already exists");
+    assertThrows(() => dir.copySync(brokenDirDest), Error, "already exists");
+    assert(brokenDirDest.isSymlinkSync());
+    await dir.copy(`${brokenDirDest.toString()}${stdPath.sep}`, {
+      overwrite: true,
+    });
+    assert(!brokenDirDest.isSymlinkSync());
+    assertEquals(brokenDirDest.join("a.txt").readTextSync(), "a");
+
+    const brokenDirDestSync = tempDir.join("broken-dir-dest-sync");
+    brokenDirDestSync.symlinkToSync("no-such-dir", { type: "dir" });
+    dir.copySync(`${brokenDirDestSync.toString()}${stdPath.sep}`, {
+      overwrite: true,
+    });
+    assert(!brokenDirDestSync.isSymlinkSync());
+    assertEquals(brokenDirDestSync.join("a.txt").readTextSync(), "a");
+
+    // cyclic destination symlink respects overwrite and can be replaced
+    const cyclicDest = tempDir.join("cyclic-dest");
+    cyclicDest.symlinkToSync(cyclicDest, { kind: "absolute", type: "dir" });
+    await assertRejects(() => dir.copy(cyclicDest), Error, "already exists");
+    assertThrows(() => dir.copySync(cyclicDest), Error, "already exists");
+    await dir.copy(cyclicDest, { overwrite: true });
+    assert(!cyclicDest.isSymlinkSync());
+    assertEquals(cyclicDest.join("a.txt").readTextSync(), "a");
+
+    const cyclicDestSync = tempDir.join("cyclic-dest-sync");
+    cyclicDestSync.symlinkToSync(cyclicDestSync, {
+      kind: "absolute",
+      type: "dir",
+    });
+    dir.copySync(cyclicDestSync, { overwrite: true });
+    assert(!cyclicDestSync.isSymlinkSync());
+    assertEquals(cyclicDestSync.join("a.txt").readTextSync(), "a");
+
+    // symlink inside srcDir pointing outside (plain, trailing sep, and via missing/..) rejects
+    const inSrcDir = tempDir.join("in-src-dir").mkdirSync();
+    inSrcDir.join("item.txt").writeSync("item");
+    const linkInSrc = inSrcDir.join("link-to-shared");
+    linkInSrc.symlinkToSync(shared, { kind: "absolute" });
+    const brokenInSrc = inSrcDir.join("broken-in-src");
+    brokenInSrc.symlinkToSync("no-such-target", { type: "dir" });
+    const unnormInSrcLink =
+      `${tempDir.toString()}${stdPath.sep}missing${stdPath.sep}..${stdPath.sep}in-src-dir${stdPath.sep}link-to-shared`;
+    const inSrcDirLink = tempDir.join("in-src-dir-link");
+    inSrcDirLink.symlinkToSync(inSrcDir, { kind: "absolute" });
+    const unnormThroughDirLink =
+      `${tempDir.toString()}${stdPath.sep}missing${stdPath.sep}..${stdPath.sep}in-src-dir-link${stdPath.sep}link-to-shared`;
+    for (
+      const target of [
+        linkInSrc.toString(),
+        `${linkInSrc.toString()}${stdPath.sep}`,
+        brokenInSrc.toString(),
+        unnormInSrcLink,
+        unnormThroughDirLink,
+      ]
+    ) {
+      await assertRejects(
+        () => inSrcDir.copy(target, { overwrite: true }),
+        Error,
+        "into a subdirectory of itself",
+      );
+      assertThrows(
+        () => inSrcDir.copySync(target, { overwrite: true }),
+        Error,
+        "into a subdirectory of itself",
+      );
+    }
+    assert(!shared.join("item.txt").existsSync());
+
+    // chained file symlinks (srcLink -> destLink -> target) succeed under overwrite
+    const chainTarget = tempDir.join("chain-target.txt").writeSync("chained");
+    const chainDest = tempDir.join("chain-dest");
+    chainDest.symlinkToSync(chainTarget, { kind: "absolute" });
+    const chainSrc = tempDir.join("chain-src");
+    chainSrc.symlinkToSync(chainDest, { kind: "absolute" });
+    await chainSrc.copy(chainDest, { overwrite: true });
+    assert(!chainDest.isSymlinkSync());
+    assertEquals(chainDest.readTextSync(), "chained");
+    assertEquals(chainSrc.readTextSync(), "chained");
+    assertEquals(chainTarget.readTextSync(), "chained");
+
+    const chainDestSync = tempDir.join("chain-dest-sync");
+    chainDestSync.symlinkToSync(chainTarget, { kind: "absolute" });
+    const chainSrcSync = tempDir.join("chain-src-sync");
+    chainSrcSync.symlinkToSync(chainDestSync, { kind: "absolute" });
+    chainSrcSync.copySync(chainDestSync, { overwrite: true });
+    assert(!chainDestSync.isSymlinkSync());
+    assertEquals(chainDestSync.readTextSync(), "chained");
+    assertEquals(chainSrcSync.readTextSync(), "chained");
+
+    // chained file symlinks inside directory copy under overwrite (async and sync)
+    const chainDirSrc = tempDir.join("chain-dir-src").mkdirSync();
+    const chainDirDest = tempDir.join("chain-dir-dest").mkdirSync();
+    chainDirDest.join("f.txt").symlinkToSync(chainTarget, { kind: "absolute" });
+    chainDirSrc.join("f.txt").symlinkToSync(chainDirDest.join("f.txt"), {
+      kind: "absolute",
+    });
+    await chainDirSrc.copy(chainDirDest, { overwrite: true });
+    assert(!chainDirDest.join("f.txt").isSymlinkSync());
+    assertEquals(chainDirDest.join("f.txt").readTextSync(), "chained");
+
+    const chainDirDestSync = tempDir.join("chain-dir-dest-sync").mkdirSync();
+    const chainDirSrcSync = tempDir.join("chain-dir-src-sync").mkdirSync();
+    chainDirDestSync.join("f.txt").symlinkToSync(chainTarget, {
+      kind: "absolute",
+    });
+    chainDirSrcSync.join("f.txt").symlinkToSync(
+      chainDirDestSync.join("f.txt"),
+      { kind: "absolute" },
+    );
+    chainDirSrcSync.copySync(chainDirDestSync, { overwrite: true });
+    assert(!chainDirDestSync.join("f.txt").isSymlinkSync());
+    assertEquals(chainDirDestSync.join("f.txt").readTextSync(), "chained");
+
+    // copying a file reached through a directory symlink onto that symlink itself
+    const viaDirLinkAsync = tempDir.join("via-dir-link-async");
+    viaDirLinkAsync.symlinkToSync(shared, { kind: "absolute" });
+    await viaDirLinkAsync.join("x.txt").copy(viaDirLinkAsync, {
+      overwrite: true,
+    });
+    assert(!viaDirLinkAsync.isSymlinkSync());
+    assertEquals(viaDirLinkAsync.readTextSync(), "shared-data");
+    assertEquals(shared.join("x.txt").readTextSync(), "shared-data");
+
+    const viaDirLinkSync = tempDir.join("via-dir-link-sync");
+    viaDirLinkSync.symlinkToSync(shared, { kind: "absolute" });
+    viaDirLinkSync.join("x.txt").copySync(viaDirLinkSync, { overwrite: true });
+    assert(!viaDirLinkSync.isSymlinkSync());
+    assertEquals(viaDirLinkSync.readTextSync(), "shared-data");
+
+    // case-insensitive filesystem (e.g. macOS APFS / Windows) catches differently-cased self/subdir
+    const upperSrcDir = tempDir.join("SRCDIR");
+    const upperStat = upperSrcDir.statSync();
+    const dirStat = dir.statSync()!;
+    if (
+      upperStat != null &&
+      upperStat.ino !== 0 &&
+      upperStat.dev === dirStat.dev &&
+      upperStat.ino === dirStat.ino
+    ) {
+      await assertRejects(
+        () => dir.copy(upperSrcDir.join("sub")),
+        Error,
+        "into a subdirectory of itself",
+      );
+      assertThrows(
+        () => dir.copySync(upperSrcDir.join("sub")),
+        Error,
+        "into a subdirectory of itself",
+      );
+      assert(!dir.join("sub").existsSync());
+    }
+
+    // trailing separator on file copy dest rejects
+    await assertRejects(
+      () =>
+        file.copy(`${targetFile.toString()}${stdPath.sep}`, {
+          overwrite: true,
+        }),
+      Error,
+    );
+    assertThrows(
+      () =>
+        file.copySync(`${targetFile.toString()}${stdPath.sep}`, {
+          overwrite: true,
+        }),
+      Error,
+    );
+    assertEquals(targetFile.readTextSync(), "untouched");
+
+    // Windows directory junctions targeting srcDir or unrelated dirs
+    if (isWindows) {
+      const selfJunction = tempDir.join("self-junction");
+      selfJunction.symlinkToSync(dir, { kind: "absolute", type: "junction" });
+      await assertRejects(
+        () => dir.copy(selfJunction, { overwrite: true }),
+        Error,
+        "to itself",
+      );
+      assertThrows(
+        () => dir.copySync(selfJunction, { overwrite: true }),
+        Error,
+        "to itself",
+      );
+      assert(selfJunction.isSymlinkSync());
+
+      const otherJunction = tempDir.join("other-junction");
+      otherJunction.symlinkToSync(shared, {
+        kind: "absolute",
+        type: "junction",
+      });
+      await dir.copy(otherJunction, { overwrite: true });
+      assert(!otherJunction.isSymlinkSync());
+      assertEquals(otherJunction.join("a.txt").readTextSync(), "a");
+      assert(!shared.join("a.txt").existsSync());
+    }
 
     // empty src or dest rejects
     await assertRejects(() => file.copy(""), Error);

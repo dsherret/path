@@ -580,41 +580,49 @@ export class Path {
   }
 
   /** Reads the entries in the directory. */
-  async *readDir(): AsyncIterable<DirEntry> {
+  async *readDir(): AsyncIterableIterator<DirEntry> {
     const dir = this.resolve();
-    for await (const entry of _fs.readDir(dir.#path)) {
-      const out = entry as DirEntry;
-      out.path = dir.join(entry.name);
-      yield out;
+    const prefix = dirPrefix(dir.#path);
+    const entries = await _fs.readDirEntries(dir.#path);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      yield new DirEntryImpl(entry, Path.#fromResolved(prefix + entry.name));
     }
   }
 
   /** Synchronously reads the entries in the directory. */
-  *readDirSync(): Iterable<DirEntry> {
+  *readDirSync(): IterableIterator<DirEntry> {
     const dir = this.resolve();
-    for (const entry of _fs.readDirSync(dir.#path)) {
-      const out = entry as DirEntry;
-      out.path = dir.join(entry.name);
-      yield out;
+    const prefix = dirPrefix(dir.#path);
+    const entries = _fs.readDirEntriesSync(dir.#path);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      yield new DirEntryImpl(entry, Path.#fromResolved(prefix + entry.name));
     }
   }
 
   /** Reads only the directory file paths, not including symlinks. */
-  async *readDirFilePaths(): AsyncIterable<Path> {
+  async *readDirFilePaths(): AsyncIterableIterator<Path> {
     const dir = this.resolve();
-    for await (const entry of _fs.readDir(dir.#path)) {
+    const prefix = dirPrefix(dir.#path);
+    const entries = await _fs.readDirEntries(dir.#path);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
       if (entry.isFile()) {
-        yield dir.join(entry.name);
+        yield Path.#fromResolved(prefix + entry.name);
       }
     }
   }
 
   /** Synchronously reads only the directory file paths, not including symlinks. */
-  *readDirFilePathsSync(): Iterable<Path> {
+  *readDirFilePathsSync(): IterableIterator<Path> {
     const dir = this.resolve();
-    for (const entry of _fs.readDirSync(dir.#path)) {
+    const prefix = dirPrefix(dir.#path);
+    const entries = _fs.readDirEntriesSync(dir.#path);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
       if (entry.isFile()) {
-        yield dir.join(entry.name);
+        yield Path.#fromResolved(prefix + entry.name);
       }
     }
   }
@@ -1065,30 +1073,16 @@ export class Path {
    * when the file doesn't exist.
    */
   async ensureRemove(options?: _fs.RemoveOptions): Promise<this> {
-    try {
-      return await this.remove(options);
-    } catch (err) {
-      if (_fs.isNotFoundError(err)) {
-        return this;
-      } else {
-        throw err;
-      }
-    }
+    await _fs.ensureRemove(this.#path, options);
+    return this;
   }
 
   /** Removes the file or directory from the file system, but doesn't throw
    * when the file doesn't exist.
    */
   ensureRemoveSync(options?: _fs.RemoveOptions): this {
-    try {
-      return this.removeSync(options);
-    } catch (err) {
-      if (_fs.isNotFoundError(err)) {
-        return this;
-      } else {
-        throw err;
-      }
-    }
+    _fs.ensureRemoveSync(this.#path, options);
+    return this;
   }
 
   /**
@@ -1485,6 +1479,36 @@ function stringifyJson(obj: unknown, pretty: boolean): string {
     throw new TypeError("Value is not JSON-serializable.");
   }
   return text + "\n";
+}
+
+class DirEntryImpl implements DirEntry {
+  readonly name: string;
+  path: Path;
+  readonly #entry: _fs.DirEntryInfo;
+
+  constructor(entry: _fs.DirEntryInfo, path: Path) {
+    this.name = entry.name;
+    this.path = path;
+    this.#entry = entry;
+  }
+
+  isFile(): boolean {
+    return this.#entry.isFile();
+  }
+
+  isDirectory(): boolean {
+    return this.#entry.isDirectory();
+  }
+
+  isSymbolicLink(): boolean {
+    return this.#entry.isSymbolicLink();
+  }
+}
+
+function dirPrefix(resolvedDir: string): string {
+  return isPlatformSeparator(resolvedDir.charCodeAt(resolvedDir.length - 1))
+    ? resolvedDir
+    : resolvedDir + SEPARATOR;
 }
 
 const LINE_READ_CHUNK_SIZE = 65536;

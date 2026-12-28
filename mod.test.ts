@@ -806,33 +806,65 @@ test("readDir", async () => {
     const dir = new Path(".").resolve();
     dir.join("file1").writeSync("");
     dir.join("file2").writeSync("");
+    dir.join("sub").mkdirSync();
+    dir.join("link").symlinkToSync(dir.join("file1"), { kind: "absolute" });
 
     const entries1 = [];
     for await (const entry of dir.readDir()) {
+      assert(entry.path === entry.path.resolve());
       entries1.push(entry);
     }
     const entries2 = Array.from(dir.readDirSync());
+    for (const entry of entries2) {
+      assert(entry.path === entry.path.resolve());
+    }
     entries1.sort((a, b) => a.name.localeCompare(b.name));
     entries2.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entries of [entries1, entries2]) {
-      assertEquals(entries.length, 2);
-      assertEquals(entries[0].name, "file1");
-      assertEquals(entries[1].name, "file2");
+      assertEquals(entries.length, 4);
+      assertEquals(entries.map((e) => e.name), [
+        "file1",
+        "file2",
+        "link",
+        "sub",
+      ]);
+      assertEquals(
+        entries.map((e) => e.path.toString()),
+        ["file1", "file2", "link", "sub"].map((n) => dir.join(n).toString()),
+      );
+      assert(entries[0].isFile() && !entries[0].isDirectory());
+      assert(entries[2].isSymbolicLink() && !entries[2].isFile());
+      assert(entries[3].isDirectory() && !entries[3].isFile());
+    }
+
+    // root path dirPrefix does not double separators
+    const root = Array.from(dir.ancestors()).at(-1)!;
+    for (const entry of root.readDirSync()) {
+      assertEquals(
+        entry.path.toString(),
+        stdPath.join(root.toString(), entry.name),
+      );
+      assert(entry.path === entry.path.resolve());
+      break;
     }
 
     const filePaths1 = [];
     for await (const path of dir.readDirFilePaths()) {
+      assert(path === path.resolve());
       filePaths1.push(path.toString());
     }
-    const filePaths2 = Array.from(dir.readDirFilePathsSync()).map((p) =>
-      p.toString()
-    );
+    const filePaths2 = Array.from(dir.readDirFilePathsSync()).map((p) => {
+      assert(p === p.resolve());
+      return p.toString();
+    });
     filePaths1.sort();
     filePaths2.sort();
     assertEquals(filePaths1, filePaths2);
-    assertEquals(filePaths1, entries1.map((entry) => entry.path.toString()));
-    assertEquals(filePaths1, entries2.map((entry) => entry.path.toString()));
+    assertEquals(filePaths1, [
+      dir.join("file1").toString(),
+      dir.join("file2").toString(),
+    ]);
   });
 });
 
@@ -1390,6 +1422,112 @@ test("remove", async () => {
     path.writeSync("asdf");
     assert(path.existsSync());
     assert(!(await path.remove()).existsSync());
+
+    // empty directory and non-empty directory
+    const emptyDir1 = new Path("empty1").mkdirSync();
+    await emptyDir1.remove();
+    assert(!emptyDir1.existsSync());
+    const emptyDir2 = new Path("empty2").mkdirSync();
+    emptyDir2.removeSync();
+    assert(!emptyDir2.existsSync());
+
+    const nonEmpty = new Path("non-empty").mkdirSync();
+    nonEmpty.join("child.txt").writeSync("x");
+    await assertRejects(() => nonEmpty.remove(), Error);
+    assertThrows(() => nonEmpty.removeSync(), Error);
+    await nonEmpty.remove({ recursive: true });
+    assert(!nonEmpty.existsSync());
+
+    // removing a symlink removes the link, not its target
+    const target = new Path("target.txt").writeSync("keep");
+    const link1 = new Path("link1");
+    link1.symlinkToSync(target, { kind: "absolute" });
+    await link1.remove();
+    assert(!link1.existsSync());
+    assertEquals(target.readTextSync(), "keep");
+
+    const dirTarget = new Path("dir-target").mkdirSync();
+    dirTarget.join("nested.txt").writeSync("keep");
+    const dirLinkSync = new Path("dir-link-sync");
+    dirLinkSync.symlinkToSync(dirTarget, { kind: "absolute" });
+    dirLinkSync.removeSync();
+    assert(!dirLinkSync.existsSync());
+    assertEquals(dirTarget.join("nested.txt").readTextSync(), "keep");
+
+    const dirLinkAsync = new Path("dir-link-async");
+    await dirLinkAsync.symlinkTo(dirTarget, { kind: "absolute" });
+    await dirLinkAsync.remove();
+    assert(!dirLinkAsync.existsSync());
+    assertEquals(dirTarget.join("nested.txt").readTextSync(), "keep");
+
+    // missing path and empty path throw without touching cwd
+    await assertRejects(() => new Path("missing").remove(), Error);
+    assertThrows(() => new Path("missing").removeSync(), Error);
+    await assertRejects(() => new Path("").remove(), Error);
+    assertThrows(() => new Path("").removeSync(), Error);
+    await assertRejects(() => new Path("").remove({ recursive: true }), Error);
+    assertThrows(() => new Path("").removeSync({ recursive: true }), Error);
+    assert(target.existsSync());
+
+    // trailing separator on a regular file does not delete the file
+    const trailingSlashFile = new Path(`target.txt${stdPath.sep}`);
+    await assertRejects(() => trailingSlashFile.remove(), Error);
+    assertThrows(() => trailingSlashFile.removeSync(), Error);
+    await assertRejects(
+      () => trailingSlashFile.remove({ recursive: true }),
+      Error,
+    );
+    assertThrows(
+      () => trailingSlashFile.removeSync({ recursive: true }),
+      Error,
+    );
+    assert(target.existsSync());
+  });
+});
+
+test("ensureRemove", async () => {
+  await withTempDir(async () => {
+    const missing = new Path("does-not-exist");
+    await missing.ensureRemove();
+    missing.ensureRemoveSync();
+    await missing.ensureRemove({ recursive: true });
+    missing.ensureRemoveSync({ recursive: true });
+
+    const file = new Path("file.txt").writeSync("x");
+    // empty path does not touch cwd
+    await new Path("").ensureRemove();
+    new Path("").ensureRemoveSync();
+    await new Path("").ensureRemove({ recursive: true });
+    new Path("").ensureRemoveSync({ recursive: true });
+    assert(file.existsSync());
+
+    // trailing separator on a regular file does not delete the file
+    await new Path(`file.txt${stdPath.sep}`).ensureRemove();
+    new Path(`file.txt${stdPath.sep}`).ensureRemoveSync();
+    assert(file.existsSync());
+
+    // path beneath regular file is treated as not found
+    await file.join("child").ensureRemove();
+    file.join("child").ensureRemoveSync();
+    await file.join("child").ensureRemove({ recursive: true });
+    file.join("child").ensureRemoveSync({ recursive: true });
+
+    await file.ensureRemove();
+    assert(!file.existsSync());
+    file.writeSync("y");
+    file.ensureRemoveSync();
+    assert(!file.existsSync());
+
+    const dir = new Path("dir").mkdirSync();
+    dir.join("sub/a.txt").writeSync("a");
+    await assertRejects(() => dir.ensureRemove(), Error);
+    assertThrows(() => dir.ensureRemoveSync(), Error);
+    await dir.ensureRemove({ recursive: true });
+    assert(!dir.existsSync());
+
+    dir.join("sub/b.txt").writeSync("b");
+    dir.ensureRemoveSync({ recursive: true });
+    assert(!dir.existsSync());
   });
 });
 
@@ -1399,10 +1537,42 @@ test("emptyDir", async () => {
     const file = dir.join("file.txt").writeSync("text");
     const subDir = dir.join("subDir").mkdirSync();
     subDir.join("test").writeSync("");
+    // exceed concurrency limit to exercise worker pool
+    for (let i = 0; i < 25; i++) {
+      dir.join(`extra-${i}.txt`).writeSync("x");
+    }
     assert((await dir.emptyDir()).existsSync());
     assert(!file.existsSync());
     assert(!subDir.existsSync());
+    assertEquals(Array.from(dir.readDirSync()).length, 0);
     assert(dir.existsSync());
+
+    // emptying an already-empty dir and creating a missing dir
+    await dir.emptyDir();
+    const missing = path.join("missing/nested");
+    await missing.emptyDir();
+    assert(missing.isDirSync());
+
+    // empty path rejects without touching cwd
+    const sentinel = path.join("sentinel.txt").writeSync("stay");
+    await assertRejects(() => new Path("").emptyDir(), Error);
+    assert(sentinel.existsSync());
+
+    // worker error waits for sibling deletions and surfaces cleanly
+    if (!isWindows && process.getuid?.() !== 0) {
+      const lockedParent = path.join("locked-parent").mkdirSync();
+      const lockedDir = lockedParent.join("locked").mkdirSync();
+      lockedDir.join("stuck.txt").writeSync("x");
+      for (let i = 0; i < 20; i++) {
+        lockedParent.join(`removable-${i}.txt`).writeSync("x");
+      }
+      lockedDir.chmodSync(0o500);
+      try {
+        await assertRejects(() => lockedParent.emptyDir(), Error);
+      } finally {
+        lockedDir.chmodSync(0o700);
+      }
+    }
   });
 });
 
@@ -1416,6 +1586,15 @@ test("emptyDirSync", async () => {
     assert(!file.existsSync());
     assert(!subDir.existsSync());
     assert(dir.existsSync());
+
+    dir.emptyDirSync();
+    const missing = path.join("missing/nested");
+    missing.emptyDirSync();
+    assert(missing.isDirSync());
+
+    const sentinel = path.join("sentinel.txt").writeSync("stay");
+    assertThrows(() => new Path("").emptyDirSync(), Error);
+    assert(sentinel.existsSync());
   });
 });
 
@@ -1451,6 +1630,51 @@ test("ensureFile", async () => {
     const file = dir.join("file.txt");
     assert((await file.ensureFile()).isFileSync());
     assert(dir.join("sub.txt").ensureFileSync().isFileSync());
+
+    // existing file content is not modified
+    file.writeSync("keep me");
+    await file.ensureFile();
+    file.ensureFileSync();
+    assertEquals(file.readTextSync(), "keep me");
+
+    // concurrent ensureFile calls on the same new file succeed without truncating
+    const concurrent = path.join("concurrent/file.txt");
+    await Promise.all([
+      concurrent.ensureFile(),
+      concurrent.ensureFile(),
+      concurrent.ensureFile(),
+    ]);
+    assert(concurrent.isFileSync());
+
+    // symlink to an existing file succeeds without modifying target
+    const fileLink = path.join("file-link.txt");
+    fileLink.symlinkToSync(file, { kind: "absolute" });
+    await fileLink.ensureFile();
+    fileLink.ensureFileSync();
+    assertEquals(file.readTextSync(), "keep me");
+
+    // directory, symlink to directory, and broken symlink throw
+    await assertRejects(() => dir.ensureFile(), Error, "is not a file");
+    assertThrows(() => dir.ensureFileSync(), Error, "is not a file");
+    const dirLink = path.join("dir-link");
+    dirLink.symlinkToSync(dir, { kind: "absolute" });
+    await assertRejects(() => dirLink.ensureFile(), Error, "is not a file");
+    assertThrows(() => dirLink.ensureFileSync(), Error, "is not a file");
+    const brokenLink = path.join("broken-link");
+    brokenLink.symlinkToSync("no-such-file", { type: "file" });
+    await assertRejects(() => brokenLink.ensureFile(), Error, "is not a file");
+    assertThrows(() => brokenLink.ensureFileSync(), Error, "is not a file");
+
+    // empty path and trailing-separator paths fail cleanly
+    await assertRejects(() => new Path("").ensureFile(), Error);
+    assertThrows(() => new Path("").ensureFileSync(), Error);
+    const trailingMissing = new Path(`missing-dir-like${stdPath.sep}`);
+    await assertRejects(() => trailingMissing.ensureFile(), Error);
+    assertThrows(() => trailingMissing.ensureFileSync(), Error);
+    assert(!new Path("missing-dir-like").existsSync());
+    const trailingExisting = new Path(`${file.toString()}${stdPath.sep}`);
+    await assertRejects(() => trailingExisting.ensureFile(), Error);
+    assertThrows(() => trailingExisting.ensureFileSync(), Error);
   });
 });
 

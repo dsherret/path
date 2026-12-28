@@ -575,6 +575,45 @@ test("exists", async () => {
     file.writeSync("");
     assert(await file.exists());
     assert(file.existsSync());
+
+    // path beneath a regular file behaves as not found across platforms
+    const underFile = file.join("child");
+    assert(!await underFile.exists());
+    assert(!underFile.existsSync());
+    assertEquals(await underFile.stat(), undefined);
+    assertEquals(underFile.statSync(), undefined);
+    assertEquals(await underFile.lstat(), undefined);
+    assertEquals(underFile.lstatSync(), undefined);
+    assert(!underFile.isFileSync());
+    assert(!underFile.isDirSync());
+    assert(!underFile.isSymlinkSync());
+    assertEquals(await underFile.readMaybeBytes(), undefined);
+    assertEquals(underFile.readMaybeBytesSync(), undefined);
+    assertEquals(await underFile.readMaybeText(), undefined);
+    assertEquals(underFile.readMaybeTextSync(), undefined);
+    assertEquals(await underFile.readMaybeJson(), undefined);
+    assertEquals(underFile.readMaybeJsonSync(), undefined);
+
+    // reading a directory still throws rather than returning undefined
+    const dir = new Path("dir").mkdirSync();
+    await assertRejects(() => dir.readMaybeBytes(), Error);
+    assertThrows(() => dir.readMaybeBytesSync(), Error);
+
+    // ENOTDIR is still surfaced for mutating operations
+    await assertRejects(() => underFile.ensureFile(), Error);
+    assertThrows(() => underFile.ensureFileSync(), Error);
+    await assertRejects(() => file.emptyDir(), Error);
+    assertThrows(() => file.emptyDirSync(), Error);
+
+    // broken symlinks return undefined from stat* and symlink info from lstat*
+    const broken = new Path("broken-link");
+    broken.symlinkToSync("missing-target", { type: "file" });
+    assertEquals(await broken.stat(), undefined);
+    assertEquals(broken.statSync(), undefined);
+    assertEquals((await broken.lstat())?.isSymbolicLink(), true);
+    assertEquals(broken.lstatSync()?.isSymbolicLink(), true);
+    assert(await broken.exists());
+    assert(broken.existsSync());
   });
 });
 
@@ -802,8 +841,45 @@ test("readBytes", async () => {
     const file = new Path("file.txt");
     const bytes = new TextEncoder().encode("asdf");
     file.writeSync(bytes);
-    assertEquals(file.readBytesSync(), bytes);
-    assertEquals(await file.readBytes(), bytes);
+    const syncBytes = file.readBytesSync();
+    const asyncBytes = await file.readBytes();
+    assertEquals(syncBytes, bytes);
+    assertEquals(asyncBytes, bytes);
+    assertEquals(Object.getPrototypeOf(syncBytes), Uint8Array.prototype);
+    assertEquals(Object.getPrototypeOf(asyncBytes), Uint8Array.prototype);
+    assertEquals(syncBytes.byteOffset, 0);
+    assertEquals(syncBytes.buffer.byteLength, syncBytes.byteLength);
+    assertEquals(asyncBytes.byteOffset, 0);
+    assertEquals(asyncBytes.buffer.byteLength, asyncBytes.byteLength);
+
+    // empty file and large file (non-pooled backing buffer)
+    const emptyFile = new Path("empty.bin").writeSync(new Uint8Array(0));
+    const emptySync = emptyFile.readBytesSync();
+    const emptyAsync = await emptyFile.readBytes();
+    assertEquals(Object.getPrototypeOf(emptySync), Uint8Array.prototype);
+    assertEquals(Object.getPrototypeOf(emptyAsync), Uint8Array.prototype);
+    assertEquals(emptySync.byteOffset, 0);
+    assertEquals(emptySync.buffer.byteLength, 0);
+    assertEquals(emptyAsync.byteOffset, 0);
+    assertEquals(emptyAsync.buffer.byteLength, 0);
+    assertEquals(emptySync, new Uint8Array(0));
+    assertEquals(emptyAsync, new Uint8Array(0));
+
+    const large = new Uint8Array(128 * 1024);
+    large[0] = 42;
+    large[large.length - 1] = 99;
+    const largeFile = new Path("large.bin").writeSync(large);
+    const largeSync = largeFile.readBytesSync();
+    const largeAsync = await largeFile.readBytes();
+    assertEquals(Object.getPrototypeOf(largeSync), Uint8Array.prototype);
+    assertEquals(Object.getPrototypeOf(largeAsync), Uint8Array.prototype);
+    assertEquals(largeSync.byteOffset, 0);
+    assertEquals(largeSync.buffer.byteLength, large.byteLength);
+    assertEquals(largeAsync.byteOffset, 0);
+    assertEquals(largeAsync.buffer.byteLength, large.byteLength);
+    assertEquals(largeSync, large);
+    assertEquals(largeAsync, large);
+
     const nonExistent = new Path("not-exists");
     assertThrows(() => nonExistent.readBytesSync());
     await assertRejects(() => nonExistent.readBytes());

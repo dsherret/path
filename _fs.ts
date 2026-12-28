@@ -1,16 +1,7 @@
 import { dirname, join } from "@std/path";
 
-const nodeProcess = globalThis.process;
-let nodeFs: typeof import("node:fs") | undefined;
-
-function getNodeFs(): typeof import("node:fs") {
-  return nodeFs ??= nodeProcess.getBuiltinModule("node:fs");
-}
-
-let nodeFsPromises: typeof import("node:fs/promises") | undefined;
-function getNodeFsPromises(): typeof import("node:fs/promises") {
-  return nodeFsPromises ??= nodeProcess.getBuiltinModule("node:fs/promises");
-}
+const IS_WINDOWS = globalThis.process?.platform === "win32";
+const NO_THROW_STAT_OPTIONS = { throwIfNoEntry: false } as const;
 
 /** Information about a file or directory. Shape matches `node:fs` `Stats`. */
 export interface FileInfo {
@@ -112,6 +103,13 @@ export function isNotFoundError(err: unknown): boolean {
   return (err as any)?.code === "ENOENT";
 }
 
+/** Checks if an error indicates a missing entry or non-directory ancestor. */
+export function isNotFoundOrNotDirError(err: unknown): boolean {
+  // deno-lint-ignore no-explicit-any
+  const code = (err as any)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
 /** Creates a "not found" error. */
 export function createNotFoundError(message: string): Error {
   const err = new Error(message);
@@ -122,7 +120,7 @@ export function createNotFoundError(message: string): Error {
 
 /** Returns true if running on Windows. */
 export function isWindows(): boolean {
-  return process.platform === "win32";
+  return IS_WINDOWS;
 }
 
 /** A file handle backed by a Node.js file descriptor. */
@@ -244,23 +242,57 @@ export class FsFile {
 }
 
 export function stat(path: string): Promise<FileInfo> {
-  return getNodeFsPromises().stat(path);
+  try {
+    return getNodeFsPromises().stat(path);
+  } catch (err) {
+    return Promise.reject(err);
+  }
 }
 
 export function statSync(path: string): FileInfo {
   return getNodeFs().statSync(path);
 }
 
+export function statSyncOrUndefined(path: string): FileInfo | undefined {
+  try {
+    return getNodeFs().statSync(path, NO_THROW_STAT_OPTIONS);
+  } catch (err) {
+    if (isNotFoundOrNotDirError(err)) {
+      return undefined;
+    }
+    throw err;
+  }
+}
+
 export function lstat(path: string): Promise<FileInfo> {
-  return getNodeFsPromises().lstat(path);
+  try {
+    return getNodeFsPromises().lstat(path);
+  } catch (err) {
+    return Promise.reject(err);
+  }
 }
 
 export function lstatSync(path: string): FileInfo {
   return getNodeFs().lstatSync(path);
 }
 
+export function lstatSyncOrUndefined(path: string): FileInfo | undefined {
+  try {
+    return getNodeFs().lstatSync(path, NO_THROW_STAT_OPTIONS);
+  } catch (err) {
+    if (isNotFoundOrNotDirError(err)) {
+      return undefined;
+    }
+    throw err;
+  }
+}
+
 export function realPath(path: string): Promise<string> {
-  return getNodeFsPromises().realpath(path);
+  try {
+    return getNodeFsPromises().realpath(path);
+  } catch (err) {
+    return Promise.reject(err);
+  }
 }
 
 export function realPathSync(path: string): string {
@@ -278,20 +310,28 @@ export function mkdirSyncFn(path: string, options?: MkdirOptions): void {
   getNodeFs().mkdirSync(path, options);
 }
 
-export async function linkFn(oldPath: string, newPath: string): Promise<void> {
-  await getNodeFsPromises().link(oldPath, newPath);
+export function linkFn(oldPath: string, newPath: string): Promise<void> {
+  try {
+    return getNodeFsPromises().link(oldPath, newPath);
+  } catch (err) {
+    return Promise.reject(err);
+  }
 }
 
 export function linkSyncFn(oldPath: string, newPath: string): void {
   getNodeFs().linkSync(oldPath, newPath);
 }
 
-export async function symlinkFn(
+export function symlinkFn(
   target: string,
   path: string,
   type?: { type: "file" | "dir" | "junction" },
 ): Promise<void> {
-  await getNodeFsPromises().symlink(target, path, type?.type);
+  try {
+    return getNodeFsPromises().symlink(target, path, type?.type);
+  } catch (err) {
+    return Promise.reject(err);
+  }
 }
 
 export function symlinkSyncFn(
@@ -317,43 +357,60 @@ export async function readFile(
   path: string,
   options?: ReadFileOptions,
 ): Promise<Uint8Array> {
-  return new Uint8Array(
-    await getNodeFsPromises().readFile(path, { signal: options?.signal }),
+  const signal = options?.signal;
+  return toUint8Array(
+    await getNodeFsPromises().readFile(
+      path,
+      signal !== undefined ? { signal } : undefined,
+    ),
   );
 }
 
 export function readFileSync(path: string): Uint8Array {
-  return new Uint8Array(getNodeFs().readFileSync(path));
+  return toUint8Array(getNodeFs().readFileSync(path));
 }
 
 export function readTextFile(
   path: string,
   options?: ReadFileOptions,
 ): Promise<string> {
-  return getNodeFsPromises().readFile(path, {
-    encoding: "utf8",
-    signal: options?.signal,
-  });
+  try {
+    const signal = options?.signal;
+    return getNodeFsPromises().readFile(
+      path,
+      signal !== undefined ? { encoding: "utf8", signal } : "utf8",
+    );
+  } catch (err) {
+    return Promise.reject(err);
+  }
 }
 
 export function readTextFileSync(path: string): string {
   return getNodeFs().readFileSync(path, "utf8");
 }
 
-export async function chmod(path: string, mode: number): Promise<void> {
-  await getNodeFsPromises().chmod(path, mode);
+export function chmod(path: string, mode: number): Promise<void> {
+  try {
+    return getNodeFsPromises().chmod(path, mode);
+  } catch (err) {
+    return Promise.reject(err);
+  }
 }
 
 export function chmodSync(path: string, mode: number): void {
   getNodeFs().chmodSync(path, mode);
 }
 
-export async function chown(
+export function chown(
   path: string,
   uid: number | null,
   gid: number | null,
 ): Promise<void> {
-  await getNodeFsPromises().chown(path, uid ?? -1, gid ?? -1);
+  try {
+    return getNodeFsPromises().chown(path, uid ?? -1, gid ?? -1);
+  } catch (err) {
+    return Promise.reject(err);
+  }
 }
 
 export function chownSync(
@@ -438,19 +495,27 @@ export function removeSync(path: string, options?: RemoveOptions): void {
   }
 }
 
-export async function copyFileFn(src: string, dest: string): Promise<void> {
-  await getNodeFsPromises().copyFile(src, dest);
+export function copyFileFn(src: string, dest: string): Promise<void> {
+  try {
+    return getNodeFsPromises().copyFile(src, dest);
+  } catch (err) {
+    return Promise.reject(err);
+  }
 }
 
 export function copyFileSyncFn(src: string, dest: string): void {
   getNodeFs().copyFileSync(src, dest);
 }
 
-export async function renameFn(
+export function renameFn(
   oldPath: string,
   newPath: string,
 ): Promise<void> {
-  await getNodeFsPromises().rename(oldPath, newPath);
+  try {
+    return getNodeFsPromises().rename(oldPath, newPath);
+  } catch (err) {
+    return Promise.reject(err);
+  }
 }
 
 export function renameSyncFn(oldPath: string, newPath: string): void {
@@ -476,7 +541,7 @@ export async function ensureFile(path: string): Promise<void> {
 }
 
 export function ensureFileSync(path: string): void {
-  const info = lstatOrUndefinedSync(path);
+  const info = lstatSyncOrUndefined(path);
   if (info != null) {
     if (info.isFile()) return;
     throw new Error(`Path '${path}' already exists and is not a file.`);
@@ -573,7 +638,7 @@ function copyRecursiveSync(
   srcInfo: FileInfo,
   overwrite: boolean,
 ): void {
-  let destInfo = lstatOrUndefinedSync(dest);
+  let destInfo = lstatSyncOrUndefined(dest);
   if (destInfo != null && !overwrite) {
     throw new Error(`'${dest}' already exists.`);
   }
@@ -606,18 +671,44 @@ async function lstatOrUndefined(path: string): Promise<FileInfo | undefined> {
   try {
     return await lstat(path);
   } catch (err) {
-    if (isNotFoundError(err)) return undefined;
+    if (isNotFoundOrNotDirError(err)) return undefined;
     throw err;
   }
 }
 
-function lstatOrUndefinedSync(path: string): FileInfo | undefined {
-  try {
-    return lstatSync(path);
-  } catch (err) {
-    if (isNotFoundError(err)) return undefined;
-    throw err;
+let nodeFs: typeof import("node:fs") | undefined;
+let nodeFsPromises: typeof import("node:fs/promises") | undefined;
+
+function getNodeFs(): typeof import("node:fs") {
+  return nodeFs ??= loadBuiltinModule<typeof import("node:fs")>("node:fs");
+}
+
+function getNodeFsPromises(): typeof import("node:fs/promises") {
+  return nodeFsPromises ??= loadBuiltinModule<
+    typeof import("node:fs/promises")
+  >(
+    "node:fs/promises",
+  );
+}
+
+function loadBuiltinModule<T>(specifier: string): T {
+  const mod = globalThis.process?.getBuiltinModule?.(specifier) as
+    | T
+    | undefined;
+  if (mod == null) {
+    throw new Error(
+      `Filesystem operations require a runtime with process.getBuiltinModule("${specifier}") support (Node.js >= 20.16 / 22.3 or Deno).`,
+    );
   }
+  return mod;
+}
+
+function toUint8Array(buf: Uint8Array): Uint8Array {
+  // reuse the backing buffer when it isn't a slice of a larger pool slab
+  if (buf.byteOffset === 0 && buf.byteLength === buf.buffer.byteLength) {
+    return buf.constructor === Uint8Array ? buf : new Uint8Array(buf.buffer);
+  }
+  return new Uint8Array(buf);
 }
 
 function openOptionsToFlags(options?: OpenOptions): number {

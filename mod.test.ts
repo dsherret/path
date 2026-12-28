@@ -1182,6 +1182,48 @@ test("write", async () => {
     const fileOnFile = file1.join("fileOnFile");
     await assertRejects(() => fileOnFile.write("asdf"), Error);
     assertThrows(() => fileOnFile.writeSync("asdf"), Error);
+
+    // create: false should not create missing parent dirs or files
+    const missingDirFile = dir.join("shouldNotExist/file.txt");
+    await assertRejects(
+      () => missingDirFile.write("x", { create: false }),
+      Error,
+    );
+    assertThrows(
+      () => missingDirFile.writeSync("x", { create: false }),
+      Error,
+    );
+    assert(!missingDirFile.parentOrThrow().existsSync());
+    // create: false succeeds on existing files (both string and Uint8Array)
+    await file1.write("updated", { create: false });
+    assertEquals(file1.readTextSync(), "updated");
+    file1.writeSync("updated2", { create: false });
+    assertEquals(file1.readTextSync(), "updated2");
+    await file1.write(new TextEncoder().encode("bytes1"), { create: false });
+    assertEquals(file1.readTextSync(), "bytes1");
+    file1.writeSync(new TextEncoder().encode("bytes2"), { create: false });
+    assertEquals(file1.readTextSync(), "bytes2");
+
+    // createNew fails if the file already exists
+    await assertRejects(() => file1.write("x", { createNew: true }), Error);
+    assertThrows(() => file1.writeSync("x", { createNew: true }), Error);
+    const createdNew = dir.join("createdNewDir/file.txt");
+    await createdNew.write("fresh", { create: false, createNew: true });
+    assertEquals(createdNew.readTextSync(), "fresh");
+
+    // live (non-aborted) AbortSignal and mode options
+    const liveController = new AbortController();
+    const signalFile = dir.join("with-signal.txt");
+    await signalFile.write("ok", { signal: liveController.signal });
+    assertEquals(signalFile.readTextSync(), "ok");
+    if (!isWindows) {
+      const modeFileAsync = dir.join("mode-async.txt");
+      await modeFileAsync.write("m", { mode: 0o600 });
+      assertEquals(modeFileAsync.statSync()!.mode & 0o777, 0o600);
+      const modeFileSync = dir.join("mode-sync.txt");
+      modeFileSync.writeSync("m", { mode: 0o600 });
+      assertEquals(modeFileSync.statSync()!.mode & 0o777, 0o600);
+    }
   });
 });
 
@@ -1197,6 +1239,8 @@ test("writeJson", async () => {
     });
     // should truncate
     assertEquals(path.readTextSync(), `{"prop":1}\n`);
+    await path.writeJson(null);
+    assertEquals(path.readTextSync(), "null\n");
 
     path.writeJsonSync({
       asdf: "test",
@@ -1206,6 +1250,12 @@ test("writeJson", async () => {
       asdf: 1,
     });
     // should truncate
+    assertEquals(path.readTextSync(), `{"asdf":1}\n`);
+
+    // non-serializable values reject/throw instead of writing "undefined\n"
+    await assertRejects(() => path.writeJson(undefined), TypeError);
+    assertThrows(() => path.writeJsonSync(undefined), TypeError);
+    assertThrows(() => path.writeJsonSync(() => {}), TypeError);
     assertEquals(path.readTextSync(), `{"asdf":1}\n`);
   });
 });
@@ -1232,6 +1282,9 @@ test("writeJsonPretty", async () => {
     });
     // should truncate
     assertEquals(path.readTextSync(), `{\n  "asdf": 1\n}\n`);
+
+    await assertRejects(() => path.writeJsonPretty(undefined), TypeError);
+    assertThrows(() => path.writeJsonPrettySync(undefined), TypeError);
   });
 });
 
@@ -1277,7 +1330,16 @@ test("open", async () => {
     file = path.openSync({ write: true, append: true });
     await file.write(new TextEncoder().encode("3"));
     file.close();
+    // double close is a safe no-op
+    file.close();
     assertEquals(path.readTextSync(), "12xt3");
+
+    // truncate alone implies write access
+    const truncFile = path.openSync({ truncate: true });
+    truncFile.writeAllSync("fresh");
+    await truncFile.writeAll(new TextEncoder().encode("!"));
+    truncFile.close();
+    assertEquals(path.readTextSync(), "fresh!");
   });
 });
 
@@ -1446,8 +1508,65 @@ test("pipeTo", async () => {
     const textFile = new Path("file.txt").writeSync(largeText);
     const otherFilePath = textFile.parentOrThrow().join("other.txt");
     const otherFile = otherFilePath.openSync({ write: true, create: true });
+    assert(otherFile.writable === otherFile.writable);
     await textFile.pipeTo(otherFile.writable);
     assertEquals(otherFilePath.readTextSync(), largeText);
+
+    // preventClose keeps destination open across multiple pipes
+    const multiPath = textFile.parentOrThrow().join("multi.txt");
+    const multiFile = multiPath.openSync({
+      write: true,
+      create: true,
+      truncate: true,
+    });
+    const part1 = new Path("part1.txt").writeSync("hello ");
+    const part2 = new Path("part2.txt").writeSync("world");
+    await part1.pipeTo(multiFile.writable, { preventClose: true });
+    await part2.pipeTo(multiFile.writable);
+    assertEquals(multiPath.readTextSync(), "hello world");
+
+    // pre-aborted signal rejects before opening even a nonexistent source
+    const controller = new AbortController();
+    controller.abort(new Error("aborted-pipe"));
+    await assertRejects(
+      () =>
+        new Path("missing.txt").pipeTo(new WritableStream(), {
+          signal: controller.signal,
+        }),
+      Error,
+      "aborted-pipe",
+    );
+
+    // readable caching, EOF auto-close, and cancel cleanup
+    const readHandle = part1.openSync({ read: true });
+    assert(readHandle.readable === readHandle.readable);
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of readHandle.readable) {
+      chunks.push(chunk);
+    }
+    assertEquals(new TextDecoder().decode(chunks[0]), "hello ");
+    assertEquals(readHandle._fd, -1);
+
+    const cancelHandle = textFile.openSync({ read: true });
+    const reader = cancelHandle.readable.getReader();
+    const first = await reader.read();
+    assert(!first.done);
+    await reader.cancel();
+    assertEquals(cancelHandle._fd, -1);
+
+    // writable handles 0-byte chunks and closes on abort
+    const abortPath = textFile.parentOrThrow().join("aborted-write.txt");
+    const abortHandle = abortPath.openSync({
+      write: true,
+      create: true,
+      truncate: true,
+    });
+    const writer = abortHandle.writable.getWriter();
+    await writer.write(new Uint8Array(0));
+    await writer.write(new TextEncoder().encode("partial"));
+    await writer.abort(new Error("stop"));
+    assertEquals(abortHandle._fd, -1);
+    assertEquals(abortPath.readTextSync(), "partial");
   });
 });
 
@@ -1504,7 +1623,28 @@ test("append", async () => {
     file.appendSync(new TextEncoder().encode("2\n"));
     await file.append("3\n");
     file.appendSync("4\n");
-    assertEquals(file.readTextSync(), "1\n2\n3\n4\n");
+    // untyped caller passing append: false cannot override append mode
+    await file.append("5\n", { append: false } as Record<string, unknown>);
+    file.appendSync("6\n", { append: false } as Record<string, unknown>);
+    assertEquals(file.readTextSync(), "1\n2\n3\n4\n5\n6\n");
+
+    // create: false and createNew: true with append
+    const missing = path.join("missing-append/file.txt");
+    await assertRejects(() => missing.append("x", { create: false }), Error);
+    assertThrows(() => missing.appendSync("x", { create: false }), Error);
+    assert(!missing.parentOrThrow().existsSync());
+    await file.append("7\n", { create: false });
+    file.appendSync("8\n", { create: false });
+    assertEquals(file.readTextSync(), "1\n2\n3\n4\n5\n6\n7\n8\n");
+
+    await assertRejects(() => file.append("x", { createNew: true }), Error);
+    assertThrows(() => file.appendSync("x", { createNew: true }), Error);
+    const freshAsync = path.join("fresh-append-async.txt");
+    await freshAsync.append("a", { createNew: true });
+    assertEquals(freshAsync.readTextSync(), "a");
+    const freshSync = path.join("fresh-append-sync.txt");
+    freshSync.appendSync("b", { createNew: true });
+    assertEquals(freshSync.readTextSync(), "b");
   });
 });
 
@@ -1552,12 +1692,13 @@ test("open read+write roundtrip", async () => {
 
 test("write honors AbortSignal", async () => {
   await withTempDir(async () => {
-    const path = new Path("file.txt");
+    const missing = new Path("missingDir/file.txt");
+    const existing = new Path("existing.txt").writeSync("original");
     const controller = new AbortController();
     controller.abort(new Error("aborted-by-test"));
     await assertRejects(
       () =>
-        path.write(new TextEncoder().encode("x"), {
+        missing.write(new TextEncoder().encode("x"), {
           signal: controller.signal,
         }),
       Error,
@@ -1565,12 +1706,30 @@ test("write honors AbortSignal", async () => {
     );
     assertThrows(
       () =>
-        path.writeSync(new TextEncoder().encode("x"), {
+        missing.writeSync(new TextEncoder().encode("x"), {
           signal: controller.signal,
         }),
       Error,
       "aborted-by-test",
     );
+    // neither file nor parent directory should have been created
+    assert(!missing.existsSync());
+    assert(!missing.parentOrThrow().existsSync());
+
+    // existing file must not be truncated, including for empty payloads
+    for (const payload of ["new", "", new Uint8Array(0)]) {
+      await assertRejects(
+        () => existing.write(payload, { signal: controller.signal }),
+        Error,
+        "aborted-by-test",
+      );
+      assertThrows(
+        () => existing.writeSync(payload, { signal: controller.signal }),
+        Error,
+        "aborted-by-test",
+      );
+      assertEquals(existing.readTextSync(), "original");
+    }
   });
 });
 
@@ -1579,14 +1738,18 @@ test("append honors AbortSignal", async () => {
     const path = new Path("file.txt").writeSync("start");
     const controller = new AbortController();
     controller.abort(new Error("aborted-by-test"));
-    await assertRejects(
-      () =>
-        path.append(new TextEncoder().encode("x"), {
-          signal: controller.signal,
-        }),
-      Error,
-      "aborted-by-test",
-    );
+    for (const payload of [new TextEncoder().encode("x"), ""]) {
+      await assertRejects(
+        () => path.append(payload, { signal: controller.signal }),
+        Error,
+        "aborted-by-test",
+      );
+      assertThrows(
+        () => path.appendSync(payload, { signal: controller.signal }),
+        Error,
+        "aborted-by-test",
+      );
+    }
     // file content unchanged
     assertEquals(path.readTextSync(), "start");
   });

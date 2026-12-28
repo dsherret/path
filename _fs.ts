@@ -447,6 +447,15 @@ export function openFileSync(path: string, options?: OpenOptions): FsFile {
   return new FsFile(fd);
 }
 
+export function closeFileAsync(file: FsFile): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    getNodeFs().close(file._fd, (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
 export function createFile(path: string): Promise<FsFile> {
   return openFile(path, {
     write: true,

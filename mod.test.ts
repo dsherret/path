@@ -939,10 +939,20 @@ test("lines", async () => {
       { content: "a\n\n", expected: ["a", ""] },
       // standalone \r is part of the line
       { content: "a\rb\n", expected: ["a\rb"] },
+      // trailing standalone \r without \n is preserved
+      { content: "a\r", expected: ["a\r"] },
+      { content: "a\r\nb\r", expected: ["a", "b\r"] },
+      { content: "\r", expected: ["\r"] },
+      { content: "\r\r\n", expected: ["\r"] },
+      { content: "\n\r", expected: ["", "\r"] },
+      // UTF-8 BOM is preserved consistently across lines* and linesIter*
+      { content: "\uFEFFa\nb\n", expected: ["\uFEFFa", "b"] },
+      { content: "\uFEFF", expected: ["\uFEFF"] },
       // empty file
       { content: "", expected: [] },
       // single newline
       { content: "\n", expected: [""] },
+      { content: "\r\n", expected: [""] },
     ];
     for (const { content, expected } of cases) {
       file.writeSync(content);
@@ -968,7 +978,7 @@ test("linesIter streams across read-buffer boundaries", async () => {
   await withTempDir(async () => {
     const file = new Path("big.txt");
     // build ~200KB across ~2000 lines with mixed \n and \r\n,
-    // larger than the 16KB internal read buffer
+    // larger than the 64KB internal read buffer
     const expected: string[] = [];
     const parts: string[] = [];
     for (let i = 0; i < 2000; i++) {
@@ -983,6 +993,127 @@ test("linesIter streams across read-buffer boundaries", async () => {
     for await (const line of file.linesIter()) asyncLines.push(line);
     assertEquals(asyncLines, expected);
     assertEquals(Array.from(file.linesIterSync()), expected);
+
+    // early consumer break exercises cleanup in finally
+    const earlyAsync: string[] = [];
+    for await (const line of file.linesIter()) {
+      earlyAsync.push(line);
+      if (earlyAsync.length === 3) break;
+    }
+    assertEquals(earlyAsync, expected.slice(0, 3));
+    const earlySync: string[] = [];
+    for (const line of file.linesIterSync()) {
+      earlySync.push(line);
+      if (earlySync.length === 3) break;
+    }
+    assertEquals(earlySync, expected.slice(0, 3));
+
+    // \r\n split exactly across the 64KB chunk boundary
+    const boundaryLine = "a".repeat(65535);
+    const splitCrLf = new Path("split-crlf.txt");
+    splitCrLf.writeSync(boundaryLine + "\r\nsecond\r\n");
+    const splitAsync: string[] = [];
+    for await (const line of splitCrLf.linesIter()) splitAsync.push(line);
+    assertEquals(splitAsync, [boundaryLine, "second"]);
+    assertEquals(Array.from(splitCrLf.linesIterSync()), [
+      boundaryLine,
+      "second",
+    ]);
+
+    // 3-chunk pending line with \r\n split right on the 128KB boundary (nl === 0)
+    const pendingBoundaryLine = "p".repeat(65536 * 2 - 1);
+    const pendingCrLf = new Path("pending-crlf.txt");
+    pendingCrLf.writeSync(pendingBoundaryLine + "\r\nnext");
+    const pendingAsync: string[] = [];
+    for await (const line of pendingCrLf.linesIter()) pendingAsync.push(line);
+    assertEquals(pendingAsync, [pendingBoundaryLine, "next"]);
+    assertEquals(Array.from(pendingCrLf.linesIterSync()), [
+      pendingBoundaryLine,
+      "next",
+    ]);
+
+    // multi-chunk line spanning >2 read buffers (with \r\n at end, and without \n at EOF)
+    const longLine = "z".repeat(200_000);
+    const longFile = new Path("long.txt");
+    longFile.writeSync(longLine + "\r\n" + longLine);
+    const longAsync: string[] = [];
+    for await (const line of longFile.linesIter()) longAsync.push(line);
+    assertEquals(longAsync, [longLine, longLine]);
+    assertEquals(Array.from(longFile.linesIterSync()), [longLine, longLine]);
+
+    // multi-byte UTF-8 character split across the 64KB chunk boundary
+    const utf8Boundary = "a".repeat(65534) + "😀\nnext";
+    const utf8File = new Path("utf8-boundary.txt");
+    utf8File.writeSync(utf8Boundary);
+    const utf8Async: string[] = [];
+    for await (const line of utf8File.linesIter()) utf8Async.push(line);
+    assertEquals(utf8Async, ["a".repeat(65534) + "😀", "next"]);
+    assertEquals(Array.from(utf8File.linesIterSync()), [
+      "a".repeat(65534) + "😀",
+      "next",
+    ]);
+
+    // truncated invalid UTF-8 at EOF across bare, post-newline, remainder, and pending paths
+    const truncatedPrefix = new Uint8Array(65536 * 2 + 2);
+    truncatedPrefix.fill(0x61, 0, 65536 * 2);
+    truncatedPrefix[65536 * 2] = 0xf0;
+    truncatedPrefix[65536 * 2 + 1] = 0x9f;
+    const truncatedCases: { bytes: Uint8Array; expected: string[] }[] = [
+      { bytes: new Uint8Array([0xf0, 0x9f]), expected: ["\uFFFD"] },
+      {
+        bytes: new Uint8Array([0x61, 0x0a, 0xf0, 0x9f]),
+        expected: ["a", "\uFFFD"],
+      },
+      { bytes: new Uint8Array([0x61, 0xf0, 0x9f]), expected: ["a\uFFFD"] },
+      {
+        bytes: truncatedPrefix,
+        expected: ["a".repeat(65536 * 2) + "\uFFFD"],
+      },
+    ];
+    const truncFile = new Path("truncated.bin");
+    for (const { bytes, expected: exp } of truncatedCases) {
+      truncFile.writeSync(bytes);
+      assertEquals(await truncFile.lines(), exp);
+      assertEquals(truncFile.linesSync(), exp);
+      const gotAsync: string[] = [];
+      for await (const line of truncFile.linesIter()) gotAsync.push(line);
+      assertEquals(gotAsync, exp);
+      assertEquals(Array.from(truncFile.linesIterSync()), exp);
+    }
+
+    // pre-aborted AbortSignal rejects before opening even a nonexistent path
+    const controller = new AbortController();
+    controller.abort(new Error("aborted-lines"));
+    const missing = new Path("does-not-exist.txt");
+    await assertRejects(
+      async () => {
+        for await (
+          const _ of missing.linesIter({ signal: controller.signal })
+        ) {
+          // unreachable
+        }
+      },
+      Error,
+      "aborted-lines",
+    );
+
+    // mid-iteration AbortSignal stops immediately within a single chunk
+    const shortFile = new Path("short.txt").writeSync("l1\nl2\nl3\nl4\n");
+    const midController = new AbortController();
+    const seen: string[] = [];
+    await assertRejects(
+      async () => {
+        for await (
+          const line of shortFile.linesIter({ signal: midController.signal })
+        ) {
+          seen.push(line);
+          midController.abort(new Error("aborted-mid-chunk"));
+        }
+      },
+      Error,
+      "aborted-mid-chunk",
+    );
+    assertEquals(seen, ["l1"]);
   });
 });
 

@@ -672,7 +672,7 @@ export class Path {
    * [Rust's `str::lines`](https://doc.rust-lang.org/std/primitive.str.html#method.lines)).
    */
   async lines(options?: _fs.ReadFileOptions): Promise<string[]> {
-    return [...splitLines(await this.readText(options))];
+    return splitLines(await this.readText(options));
   }
 
   /** Synchronously reads the file's text and returns an array of its lines.
@@ -680,7 +680,7 @@ export class Path {
    * See `.lines()` for the splitting semantics.
    */
   linesSync(): string[] {
-    return [...splitLines(this.readTextSync())];
+    return splitLines(this.readTextSync());
   }
 
   /** Streams the file and iterates over its lines without loading it all into memory.
@@ -690,33 +690,52 @@ export class Path {
   async *linesIter(
     options?: _fs.ReadFileOptions,
   ): AsyncIterableIterator<string> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
     const file = await _fs.openFile(this.#path, { read: true });
     try {
-      const decoder = new TextDecoder();
-      const chunk = new Uint8Array(16384);
-      let buffer = "";
+      const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+      const chunk = new Uint8Array(LINE_READ_CHUNK_SIZE);
+      const lineBuf = new LineBuffer();
       while (true) {
-        options?.signal?.throwIfAborted();
+        signal?.throwIfAborted();
         const n = await file.read(chunk);
+        signal?.throwIfAborted();
         if (n === 0) break;
-        buffer += decoder.decode(chunk.subarray(0, n), { stream: true });
-        let start = 0;
+        const decoded = decoder.decode(
+          n === chunk.length ? chunk : chunk.subarray(0, n),
+          { stream: true },
+        );
+        if (decoded.length === 0) continue;
+        let nl = decoded.indexOf("\n");
+        if (nl === -1) {
+          lineBuf.appendChunk(decoded);
+          continue;
+        }
+        yield lineBuf.completeFirstLine(decoded, nl);
+        let start = nl + 1;
         while (true) {
-          const nl = buffer.indexOf("\n", start);
+          nl = decoded.indexOf("\n", start);
           if (nl === -1) break;
-          const end = nl > start && buffer.charCodeAt(nl - 1) === 13
+          signal?.throwIfAborted();
+          const end = nl > start && decoded.charCodeAt(nl - 1) === 13
             ? nl - 1
             : nl;
-          yield buffer.substring(start, end);
+          yield decoded.substring(start, end);
           start = nl + 1;
         }
-        if (start > 0) buffer = buffer.substring(start);
+        if (start < decoded.length) {
+          lineBuf.setRemainder(decoded.substring(start));
+        }
       }
-      buffer += decoder.decode();
-      if (buffer !== "") yield buffer;
+      const lastLine = lineBuf.flush(decoder.decode());
+      if (lastLine !== undefined) {
+        signal?.throwIfAborted();
+        yield lastLine;
+      }
     } finally {
       try {
-        file.close();
+        await _fs.closeFileAsync(file);
       } catch {
         // ignore
       }
@@ -731,27 +750,41 @@ export class Path {
   *linesIterSync(): IterableIterator<string> {
     const file = _fs.openFileSync(this.#path, { read: true });
     try {
-      const decoder = new TextDecoder();
-      const chunk = new Uint8Array(16384);
-      let buffer = "";
+      const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+      const chunk = new Uint8Array(LINE_READ_CHUNK_SIZE);
+      const lineBuf = new LineBuffer();
       while (true) {
         const n = file.readSync(chunk);
         if (n === 0) break;
-        buffer += decoder.decode(chunk.subarray(0, n), { stream: true });
-        let start = 0;
+        const decoded = decoder.decode(
+          n === chunk.length ? chunk : chunk.subarray(0, n),
+          { stream: true },
+        );
+        if (decoded.length === 0) continue;
+        let nl = decoded.indexOf("\n");
+        if (nl === -1) {
+          lineBuf.appendChunk(decoded);
+          continue;
+        }
+        yield lineBuf.completeFirstLine(decoded, nl);
+        let start = nl + 1;
         while (true) {
-          const nl = buffer.indexOf("\n", start);
+          nl = decoded.indexOf("\n", start);
           if (nl === -1) break;
-          const end = nl > start && buffer.charCodeAt(nl - 1) === 13
+          const end = nl > start && decoded.charCodeAt(nl - 1) === 13
             ? nl - 1
             : nl;
-          yield buffer.substring(start, end);
+          yield decoded.substring(start, end);
           start = nl + 1;
         }
-        if (start > 0) buffer = buffer.substring(start);
+        if (start < decoded.length) {
+          lineBuf.setRemainder(decoded.substring(start));
+        }
       }
-      buffer += decoder.decode();
-      if (buffer !== "") yield buffer;
+      const lastLine = lineBuf.flush(decoder.decode());
+      if (lastLine !== undefined) {
+        yield lastLine;
+      }
     } finally {
       try {
         file.close();
@@ -1520,22 +1553,83 @@ function writeAllSync(
   }
 }
 
-function* splitLines(text: string): Generator<string> {
-  if (text === "") return;
-  let start = 0;
-  while (true) {
-    const nl = text.indexOf("\n", start);
-    if (nl === -1) {
-      if (start < text.length) yield text.substring(start);
-      return;
+const LINE_READ_CHUNK_SIZE = 65536;
+
+class LineBuffer {
+  #remainder = "";
+  #pending: string[] | undefined;
+
+  appendChunk(decoded: string): void {
+    if (this.#pending !== undefined) {
+      this.#pending.push(decoded);
+    } else if (this.#remainder.length === 0) {
+      this.#remainder = decoded;
+    } else {
+      this.#pending = [this.#remainder, decoded];
+      this.#remainder = "";
     }
-    // strip \r when it immediately precedes \n
-    const end = nl > start && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
-    yield text.substring(start, end);
-    start = nl + 1;
-    // a final line ending does not produce a trailing blank line
-    if (start === text.length) return;
   }
+
+  completeFirstLine(decoded: string, nl: number): string {
+    let line: string;
+    if (this.#pending !== undefined) {
+      if (nl > 0) this.#pending.push(decoded.substring(0, nl));
+      line = this.#pending.join("");
+      this.#pending = undefined;
+    } else if (this.#remainder.length > 0) {
+      line = nl > 0
+        ? this.#remainder + decoded.substring(0, nl)
+        : this.#remainder;
+      this.#remainder = "";
+    } else {
+      line = decoded.substring(0, nl);
+    }
+    if (line.length > 0 && line.charCodeAt(line.length - 1) === 13) {
+      return line.substring(0, line.length - 1);
+    }
+    return line;
+  }
+
+  setRemainder(text: string): void {
+    this.#remainder = text;
+  }
+
+  flush(tail: string): string | undefined {
+    if (this.#pending !== undefined) {
+      if (tail.length > 0) this.#pending.push(tail);
+      const out = this.#pending.join("");
+      this.#pending = undefined;
+      return out;
+    }
+    if (this.#remainder.length > 0 || tail.length > 0) {
+      const out = this.#remainder.length > 0
+        ? (tail.length > 0 ? this.#remainder + tail : this.#remainder)
+        : tail;
+      this.#remainder = "";
+      return out;
+    }
+    return undefined;
+  }
+}
+
+function splitLines(text: string): string[] {
+  if (text === "") return [];
+  const lines = text.split("\n");
+  const endedWithNewline = lines[lines.length - 1] === "";
+  if (endedWithNewline) {
+    lines.pop();
+  }
+  if (text.includes("\r")) {
+    // only strip \r from lines that were followed by \n
+    const limit = endedWithNewline ? lines.length : lines.length - 1;
+    for (let i = 0; i < limit; i++) {
+      const line = lines[i];
+      if (line.length > 0 && line.charCodeAt(line.length - 1) === 13) {
+        lines[i] = line.substring(0, line.length - 1);
+      }
+    }
+  }
+  return lines;
 }
 
 const IS_WINDOWS_PATH = SEPARATOR === "\\";

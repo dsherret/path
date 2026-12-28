@@ -250,7 +250,7 @@ export class Path {
     try {
       return await _fs.stat(this.#path);
     } catch (err) {
-      if (_fs.isNotFoundError(err)) {
+      if (_fs.isNotFoundOrNotDirError(err)) {
         return undefined;
       } else {
         throw err;
@@ -260,15 +260,7 @@ export class Path {
 
   /** Synchronously resolves the file info of this path following symlinks. */
   statSync(): _fs.FileInfo | undefined {
-    try {
-      return _fs.statSync(this.#path);
-    } catch (err) {
-      if (_fs.isNotFoundError(err)) {
-        return undefined;
-      } else {
-        throw err;
-      }
-    }
+    return _fs.statSyncOrUndefined(this.#path);
   }
 
   /** Resolves the file info of this path without following symlinks. */
@@ -276,7 +268,7 @@ export class Path {
     try {
       return await _fs.lstat(this.#path);
     } catch (err) {
-      if (_fs.isNotFoundError(err)) {
+      if (_fs.isNotFoundOrNotDirError(err)) {
         return undefined;
       } else {
         throw err;
@@ -286,15 +278,7 @@ export class Path {
 
   /** Synchronously resolves the file info of this path without following symlinks. */
   lstatSync(): _fs.FileInfo | undefined {
-    try {
-      return _fs.lstatSync(this.#path);
-    } catch (err) {
-      if (_fs.isNotFoundError(err)) {
-        return undefined;
-      } else {
-        throw err;
-      }
-    }
+    return _fs.lstatSyncOrUndefined(this.#path);
   }
 
   /**
@@ -1492,7 +1476,7 @@ async function notFoundToUndefined<T>(action: () => Promise<T>) {
   try {
     return await action();
   } catch (err) {
-    if (_fs.isNotFoundError(err)) {
+    if (_fs.isNotFoundOrNotDirError(err)) {
       return undefined;
     } else {
       throw err;
@@ -1504,7 +1488,7 @@ function notFoundToUndefinedSync<T>(action: () => T) {
   try {
     return action();
   } catch (err) {
-    if (_fs.isNotFoundError(err)) {
+    if (_fs.isNotFoundOrNotDirError(err)) {
       return undefined;
     } else {
       throw err;

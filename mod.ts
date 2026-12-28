@@ -839,12 +839,8 @@ export class Path {
     data: string | Uint8Array,
     options?: _fs.WriteFileOptions,
   ): Promise<this> {
-    const bytes = typeof data === "string"
-      ? new TextEncoder().encode(data)
-      : data;
-    await this.#withFileForWriting(options, (file) => {
-      return writeAll(file, bytes, options?.signal);
-    });
+    options?.signal?.throwIfAborted();
+    await this.#writeFileMaybeCreatingDirectory(data, options);
     return this;
   }
 
@@ -856,12 +852,8 @@ export class Path {
     data: string | Uint8Array,
     options?: _fs.WriteFileOptions,
   ): this {
-    const bytes = typeof data === "string"
-      ? new TextEncoder().encode(data)
-      : data;
-    this.#withFileForWritingSync(options, (file) => {
-      writeAllSync(file, bytes, options?.signal);
-    });
+    options?.signal?.throwIfAborted();
+    this.#writeFileMaybeCreatingDirectorySync(data, options);
     return this;
   }
 
@@ -884,13 +876,13 @@ export class Path {
     obj: unknown,
     options?: _fs.WriteFileOptions,
   ): Promise<this> {
-    await this.write(JSON.stringify(obj) + "\n", options);
+    await this.write(stringifyJson(obj, false), options);
     return this;
   }
 
   /** Synchronously writes out the provided object as compact JSON. */
   writeJsonSync(obj: unknown, options?: _fs.WriteFileOptions): this {
-    this.writeSync(JSON.stringify(obj) + "\n", options);
+    this.writeSync(stringifyJson(obj, false), options);
     return this;
   }
 
@@ -899,13 +891,13 @@ export class Path {
     obj: unknown,
     options?: _fs.WriteFileOptions,
   ): Promise<this> {
-    await this.write(JSON.stringify(obj, undefined, 2) + "\n", options);
+    await this.write(stringifyJson(obj, true), options);
     return this;
   }
 
   /** Synchronously writes out the provided object as formatted JSON. */
   writeJsonPrettySync(obj: unknown, options?: _fs.WriteFileOptions): this {
-    this.writeSync(JSON.stringify(obj, undefined, 2) + "\n", options);
+    this.writeSync(stringifyJson(obj, true), options);
     return this;
   }
 
@@ -917,12 +909,13 @@ export class Path {
     data: string | Uint8Array,
     options?: Omit<_fs.WriteFileOptions, "append">,
   ): Promise<this> {
-    const bytes = typeof data === "string"
-      ? new TextEncoder().encode(data)
-      : data;
-    await this.#withFileForAppending(
-      options,
-      (file) => writeAll(file, bytes, options?.signal),
+    options?.signal?.throwIfAborted();
+    await this.#writeFileMaybeCreatingDirectory(
+      data,
+      options === undefined ? APPEND_WRITE_OPTIONS : {
+        ...options,
+        append: true,
+      },
     );
     return this;
   }
@@ -935,54 +928,31 @@ export class Path {
     data: string | Uint8Array,
     options?: Omit<_fs.WriteFileOptions, "append">,
   ): this {
-    const bytes = typeof data === "string"
-      ? new TextEncoder().encode(data)
-      : data;
-    this.#withFileForAppendingSync(options, (file) => {
-      writeAllSync(file, bytes, options?.signal);
-    });
+    options?.signal?.throwIfAborted();
+    this.#writeFileMaybeCreatingDirectorySync(
+      data,
+      options === undefined ? APPEND_WRITE_OPTIONS : {
+        ...options,
+        append: true,
+      },
+    );
     return this;
   }
 
-  #withFileForAppending<T>(
-    options: Omit<_fs.WriteFileOptions, "append"> | undefined,
-    action: (file: _fs.FsFile) => Promise<T>,
-  ) {
-    return this.#withFileForWriting({
-      append: true,
-      ...options,
-    }, action);
-  }
-
-  async #withFileForWriting<T>(
+  /** Writes a file, creating parent directories if they do not exist. */
+  async #writeFileMaybeCreatingDirectory(
+    data: string | Uint8Array,
     options: _fs.WriteFileOptions | undefined,
-    action: (file: _fs.FsFile) => Promise<T>,
-  ) {
-    const file = await this.#openFileMaybeCreatingDirectory({
-      write: true,
-      create: true,
-      truncate: options?.append !== true,
-      ...options,
-    });
-    try {
-      return await action(file);
-    } finally {
-      try {
-        file.close();
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  /** Opens a file, but handles if the directory does not exist. */
-  async #openFileMaybeCreatingDirectory(options: _fs.OpenOptions) {
+  ): Promise<void> {
     const resolvedPath = this.resolve(); // pre-resolve before going async in case the cwd changes
     try {
-      return await resolvedPath.open(options);
+      await _fs.writeFile(resolvedPath.#path, data, options);
     } catch (err) {
-      if (_fs.isNotFoundError(err)) {
-        // attempt to create the parent directory when it doesn't exist
+      if (
+        _fs.isNotFoundError(err) &&
+        (options?.create !== false || options?.createNew === true)
+      ) {
+        options?.signal?.throwIfAborted();
         const parent = resolvedPath.parent();
         if (parent != null) {
           try {
@@ -991,56 +961,25 @@ export class Path {
             throw err; // throw the original error
           }
         }
-        return await resolvedPath.open(options);
+        await _fs.writeFile(resolvedPath.#path, data, options);
       } else {
         throw err;
       }
     }
   }
 
-  #withFileForAppendingSync<T>(
-    options: Omit<_fs.WriteFileOptions, "append"> | undefined,
-    action: (file: _fs.FsFile) => T,
-  ) {
-    return this.#withFileForWritingSync({
-      append: true,
-      ...options,
-    }, action);
-  }
-
-  #withFileForWritingSync<T>(
+  /** Synchronously writes a file, creating parent directories if they do not exist. */
+  #writeFileMaybeCreatingDirectorySync(
+    data: string | Uint8Array,
     options: _fs.WriteFileOptions | undefined,
-    action: (file: _fs.FsFile) => T,
-  ) {
-    const file = this.#openFileForWritingSync(options);
+  ): void {
     try {
-      return action(file);
-    } finally {
-      try {
-        file.close();
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  /** Opens a file for writing, but handles if the directory does not exist. */
-  #openFileForWritingSync(options: _fs.WriteFileOptions | undefined) {
-    return this.#openFileMaybeCreatingDirectorySync({
-      write: true,
-      create: true,
-      truncate: options?.append !== true,
-      ...options,
-    });
-  }
-
-  /** Opens a file for writing, but handles if the directory does not exist. */
-  #openFileMaybeCreatingDirectorySync(options: _fs.OpenOptions) {
-    try {
-      return this.openSync(options);
+      _fs.writeFileSync(this.#path, data, options);
     } catch (err) {
-      if (_fs.isNotFoundError(err)) {
-        // attempt to create the parent directory when it doesn't exist
+      if (
+        _fs.isNotFoundError(err) &&
+        (options?.create !== false || options?.createNew === true)
+      ) {
         const parent = this.resolve().parent();
         if (parent != null) {
           try {
@@ -1049,7 +988,7 @@ export class Path {
             throw err; // throw the original error
           }
         }
-        return this.openSync(options);
+        _fs.writeFileSync(this.#path, data, options);
       } else {
         throw err;
       }
@@ -1082,42 +1021,32 @@ export class Path {
 
   /** Creates a new file or opens the existing one. */
   create(): Promise<FsFileWrapper> {
-    return _fs.createFile(this.#path)
-      .then((file) => createFsFileWrapper(file));
+    return this.open(CREATE_OPEN_OPTIONS);
   }
 
   /** Synchronously creates a new file or opens the existing one. */
   createSync(): FsFileWrapper {
-    return createFsFileWrapper(_fs.createFileSync(this.#path));
+    return this.openSync(CREATE_OPEN_OPTIONS);
   }
 
   /** Creates a file throwing if a file previously existed. */
   createNew(): Promise<FsFileWrapper> {
-    return this.open({
-      createNew: true,
-      read: true,
-      write: true,
-    });
+    return this.open(CREATE_NEW_OPEN_OPTIONS);
   }
 
   /** Synchronously creates a file throwing if a file previously existed. */
   createNewSync(): FsFileWrapper {
-    return this.openSync({
-      createNew: true,
-      read: true,
-      write: true,
-    });
+    return this.openSync(CREATE_NEW_OPEN_OPTIONS);
   }
 
   /** Opens a file. */
   open(options?: _fs.OpenOptions): Promise<FsFileWrapper> {
-    return _fs.openFile(this.#path, options)
-      .then((file) => createFsFileWrapper(file));
+    return _fs.openFd(this.#path, options).then((fd) => new FsFileWrapper(fd));
   }
 
   /** Opens a file synchronously. */
   openSync(options?: _fs.OpenOptions): FsFileWrapper {
-    return createFsFileWrapper(_fs.openFileSync(this.#path, options));
+    return new FsFileWrapper(_fs.openFdSync(this.#path, options));
   }
 
   /** Removes the file or directory from the file system. */
@@ -1352,12 +1281,13 @@ export class Path {
     dest: WritableStream<Uint8Array>,
     options?: StreamPipeOptions,
   ): Promise<this> {
+    options?.signal?.throwIfAborted();
     const file = await _fs.openFile(this.#path, { read: true });
     try {
       await file.readable.pipeTo(dest, options);
     } finally {
       try {
-        file.close();
+        await _fs.closeFileAsync(file);
       } catch {
         // ignore
       }
@@ -1398,28 +1328,29 @@ function ensurePath(path: PathLike): Path {
   return path instanceof Path ? path : new Path(path);
 }
 
-function createFsFileWrapper(file: _fs.FsFile): FsFileWrapper {
-  Object.setPrototypeOf(file, FsFileWrapper.prototype);
-  return file as FsFileWrapper;
-}
-
 /** A handle to an open file. */
 export class FsFileWrapper extends _fs.FsFile {
   /** Writes the provided text to this file, looping to handle partial writes. */
   writeText(text: string): Promise<this> {
-    return this.writeBytes(new TextEncoder().encode(text));
+    return this.writeBytes(_fs.encodeUtf8(text));
   }
 
   /** Synchronously writes the provided text to this file, looping to handle partial writes. */
   writeTextSync(text: string): this {
-    return this.writeBytesSync(new TextEncoder().encode(text));
+    return this.writeBytesSync(_fs.encodeUtf8(text));
   }
 
   /** Writes all the provided bytes to this file, looping to handle partial writes. */
   async writeBytes(bytes: Uint8Array): Promise<this> {
     let nwritten = 0;
     while (nwritten < bytes.length) {
-      nwritten += await this.write(bytes.subarray(nwritten));
+      const written = await this.write(
+        nwritten === 0 ? bytes : bytes.subarray(nwritten),
+      );
+      if (written === 0) {
+        throw new Error("Write returned 0 bytes.");
+      }
+      nwritten += written;
     }
     return this;
   }
@@ -1428,7 +1359,13 @@ export class FsFileWrapper extends _fs.FsFile {
   writeBytesSync(bytes: Uint8Array): this {
     let nwritten = 0;
     while (nwritten < bytes.length) {
-      nwritten += this.writeSync(bytes.subarray(nwritten));
+      const written = this.writeSync(
+        nwritten === 0 ? bytes : bytes.subarray(nwritten),
+      );
+      if (written === 0) {
+        throw new Error("Write returned 0 bytes.");
+      }
+      nwritten += written;
     }
     return this;
   }
@@ -1529,28 +1466,25 @@ function notFoundToUndefinedSync<T>(action: () => T) {
   }
 }
 
-async function writeAll(
-  writer: { write(data: Uint8Array): Promise<number> },
-  data: Uint8Array,
-  signal?: AbortSignal,
-) {
-  let nwritten = 0;
-  while (nwritten < data.length) {
-    signal?.throwIfAborted();
-    nwritten += await writer.write(data.subarray(nwritten));
-  }
-}
+const APPEND_WRITE_OPTIONS: _fs.WriteFileOptions = { append: true };
+const CREATE_OPEN_OPTIONS: _fs.OpenOptions = {
+  write: true,
+  create: true,
+  truncate: true,
+  read: true,
+};
+const CREATE_NEW_OPEN_OPTIONS: _fs.OpenOptions = {
+  createNew: true,
+  read: true,
+  write: true,
+};
 
-function writeAllSync(
-  writer: { writeSync(data: Uint8Array): number },
-  data: Uint8Array,
-  signal?: AbortSignal,
-) {
-  let nwritten = 0;
-  while (nwritten < data.length) {
-    signal?.throwIfAborted();
-    nwritten += writer.writeSync(data.subarray(nwritten));
+function stringifyJson(obj: unknown, pretty: boolean): string {
+  const text = pretty ? JSON.stringify(obj, undefined, 2) : JSON.stringify(obj);
+  if (text === undefined) {
+    throw new TypeError("Value is not JSON-serializable.");
   }
+  return text + "\n";
 }
 
 const LINE_READ_CHUNK_SIZE = 65536;

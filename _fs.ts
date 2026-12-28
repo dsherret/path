@@ -2,6 +2,9 @@ import { dirname, join } from "@std/path";
 
 const IS_WINDOWS = globalThis.process?.platform === "win32";
 const NO_THROW_STAT_OPTIONS = { throwIfNoEntry: false } as const;
+const STREAM_READ_CHUNK_SIZE = 65536;
+const APPEND_FILE_OPTIONS = { flag: "a" } as const;
+const textEncoder = new TextEncoder();
 
 /** Information about a file or directory. Shape matches `node:fs` `Stats`. */
 export interface FileInfo {
@@ -123,10 +126,20 @@ export function isWindows(): boolean {
   return IS_WINDOWS;
 }
 
+/** Encodes a string as UTF-8 bytes. */
+export function encodeUtf8(text: string): Uint8Array {
+  return textEncoder.encode(text);
+}
+
 /** A file handle backed by a Node.js file descriptor. */
 export class FsFile {
   /** @internal */
   _fd: number;
+  #inFlightCount = 0;
+  #onIdle: (() => void)[] | undefined;
+  #closePromise: Promise<void> | undefined;
+  #readable: ReadableStream<Uint8Array> | undefined;
+  #writable: WritableStream<Uint8Array> | undefined;
 
   /** @internal */
   constructor(fd: number) {
@@ -138,21 +151,26 @@ export class FsFile {
    * Strings are encoded as UTF-8.
    */
   write(data: string | Uint8Array): Promise<number> {
-    const bytes = typeof data === "string"
-      ? new TextEncoder().encode(data)
-      : data;
+    const bytes = typeof data === "string" ? textEncoder.encode(data) : data;
     return new Promise<number>((resolve, reject) => {
-      getNodeFs().write(
-        this._fd,
-        bytes,
-        0,
-        bytes.length,
-        null,
-        (err, written: number) => {
-          if (err) reject(err);
-          else resolve(written);
-        },
-      );
+      this.#beginOp();
+      try {
+        getNodeFs().write(
+          this._fd,
+          bytes,
+          0,
+          bytes.length,
+          null,
+          (err, written: number) => {
+            this.#endOp();
+            if (err) reject(err);
+            else resolve(written);
+          },
+        );
+      } catch (err) {
+        this.#endOp();
+        reject(err);
+      }
     });
   }
 
@@ -161,26 +179,31 @@ export class FsFile {
    * Strings are encoded as UTF-8.
    */
   writeSync(data: string | Uint8Array): number {
-    const bytes = typeof data === "string"
-      ? new TextEncoder().encode(data)
-      : data;
+    const bytes = typeof data === "string" ? textEncoder.encode(data) : data;
     return getNodeFs().writeSync(this._fd, bytes, 0, bytes.length);
   }
 
   /** Reads into `buf`, resolving to the number of bytes read (0 at EOF). */
   read(buf: Uint8Array): Promise<number> {
     return new Promise<number>((resolve, reject) => {
-      getNodeFs().read(
-        this._fd,
-        buf,
-        0,
-        buf.length,
-        null,
-        (err, bytesRead: number) => {
-          if (err) reject(err);
-          else resolve(bytesRead);
-        },
-      );
+      this.#beginOp();
+      try {
+        getNodeFs().read(
+          this._fd,
+          buf,
+          0,
+          buf.length,
+          null,
+          (err, bytesRead: number) => {
+            this.#endOp();
+            if (err) reject(err);
+            else resolve(bytesRead);
+          },
+        );
+      } catch (err) {
+        this.#endOp();
+        reject(err);
+      }
     });
   }
 
@@ -191,53 +214,181 @@ export class FsFile {
 
   /** Closes the file handle. */
   close(): void {
-    getNodeFs().closeSync(this._fd);
+    const fd = this._fd;
+    if (fd < 0) return;
+    this._fd = -1;
+    getNodeFs().closeSync(fd);
   }
 
   /** A writable stream that writes to this file. */
   get writable(): WritableStream<Uint8Array> {
-    const fd = this._fd;
-    return new WritableStream({
-      write(chunk) {
+    return this.#writable ??= new WritableStream({
+      write: (chunk) => {
+        if (chunk.length === 0) return;
+        const fs = getNodeFs();
         return new Promise<void>((resolve, reject) => {
-          getNodeFs().write(fd, chunk, 0, chunk.length, null, (err) => {
-            if (err) reject(err);
+          this.#beginOp();
+          const finish = (err?: unknown) => {
+            this.#endOp();
+            if (err !== undefined) reject(err);
             else resolve();
-          });
+          };
+          const writeNext = (offset: number) => {
+            try {
+              fs.write(
+                this._fd,
+                chunk,
+                offset,
+                chunk.length - offset,
+                null,
+                (err, written: number) => {
+                  if (err) {
+                    finish(err);
+                    return;
+                  }
+                  if (written === 0) {
+                    finish(new Error("Write returned 0 bytes."));
+                    return;
+                  }
+                  const nextOffset = offset + written;
+                  if (nextOffset < chunk.length) {
+                    writeNext(nextOffset);
+                  } else {
+                    finish();
+                  }
+                },
+              );
+            } catch (err) {
+              finish(err);
+            }
+          };
+          writeNext(0);
         });
+      },
+      close: () => this._closeAsync(),
+      abort: async () => {
+        try {
+          await this._closeAsync();
+        } catch {
+          // ignore
+        }
       },
     });
   }
 
   /** A readable stream that reads from this file. */
   get readable(): ReadableStream<Uint8Array> {
-    const fd = this._fd;
-    return new ReadableStream({
-      pull(controller) {
-        return new Promise<void>((resolve, reject) => {
-          const buf = new Uint8Array(16384);
-          getNodeFs().read(
-            fd,
-            buf,
-            0,
-            buf.length,
-            null,
-            (err, bytesRead: number) => {
-              if (err) {
-                reject(err);
-                return;
-              }
-              if (bytesRead === 0) {
-                controller.close();
-              } else {
-                controller.enqueue(buf.subarray(0, bytesRead));
-              }
-              resolve();
-            },
+    if (this.#readable !== undefined) {
+      return this.#readable;
+    }
+    let cancelled = false;
+    return this.#readable = new ReadableStream({
+      pull: async (controller) => {
+        const fs = getNodeFs();
+        const buf = new Uint8Array(STREAM_READ_CHUNK_SIZE);
+        let bytesRead: number;
+        try {
+          bytesRead = await new Promise<number>((resolve, reject) => {
+            this.#beginOp();
+            try {
+              fs.read(
+                this._fd,
+                buf,
+                0,
+                buf.length,
+                null,
+                (err, n: number) => {
+                  this.#endOp();
+                  if (err) reject(err);
+                  else resolve(n);
+                },
+              );
+            } catch (err) {
+              this.#endOp();
+              reject(err);
+            }
+          });
+        } catch (err) {
+          try {
+            await this._closeAsync();
+          } catch {
+            // ignore
+          }
+          throw err;
+        }
+        if (cancelled) return;
+        if (bytesRead === 0) {
+          try {
+            await this._closeAsync();
+          } catch {
+            // ignore
+          }
+          if (!cancelled) {
+            controller.close();
+          }
+        } else {
+          controller.enqueue(
+            bytesRead === buf.length ? buf : buf.slice(0, bytesRead),
           );
-        });
+        }
+      },
+      cancel: async () => {
+        cancelled = true;
+        try {
+          await this._closeAsync();
+        } catch {
+          // ignore
+        }
       },
     });
+  }
+
+  /** @internal */
+  _closeAsync(): Promise<void> {
+    if (this.#closePromise !== undefined) {
+      return this.#closePromise;
+    }
+    if (this._fd < 0) {
+      return Promise.resolve();
+    }
+    const promise = this.#performCloseAsync();
+    this.#closePromise = promise;
+    return promise;
+  }
+
+  async #performCloseAsync(): Promise<void> {
+    try {
+      while (this.#inFlightCount > 0) {
+        await new Promise<void>((resolve) => {
+          (this.#onIdle ??= []).push(resolve);
+        });
+      }
+      const fd = this._fd;
+      if (fd < 0) return;
+      this._fd = -1;
+      await new Promise<void>((resolve, reject) => {
+        getNodeFs().close(fd, (err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    } finally {
+      this.#closePromise = undefined;
+    }
+  }
+
+  #beginOp(): void {
+    this.#inFlightCount++;
+  }
+
+  #endOp(): void {
+    if (--this.#inFlightCount === 0 && this.#onIdle !== undefined) {
+      const callbacks = this.#onIdle;
+      this.#onIdle = undefined;
+      for (const cb of callbacks) {
+        cb();
+      }
+    }
   }
 }
 
@@ -421,39 +572,174 @@ export function chownSync(
   getNodeFs().chownSync(path, uid ?? -1, gid ?? -1);
 }
 
-export function openFile(
+export function writeFile(
+  path: string,
+  data: string | Uint8Array,
+  options?: WriteFileOptions,
+): Promise<void> {
+  try {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    if (options === undefined) {
+      return getNodeFsPromises().writeFile(path, data);
+    }
+    const mode = options.mode;
+    if (
+      options.append === true &&
+      options.create === undefined &&
+      options.createNew === undefined &&
+      mode === undefined &&
+      signal === undefined
+    ) {
+      return getNodeFsPromises().writeFile(path, data, APPEND_FILE_OPTIONS);
+    }
+    if (
+      IS_WINDOWS &&
+      options.create === false &&
+      options.createNew !== true &&
+      options.append !== true
+    ) {
+      return writeExistingFileTruncated(path, data, signal);
+    }
+    const flag = writeOptionsToFlags(options);
+    const opts: {
+      flag: number | string;
+      mode?: number;
+      signal?: AbortSignal;
+    } = { flag };
+    if (mode !== undefined) opts.mode = mode;
+    if (signal !== undefined) opts.signal = signal;
+    return getNodeFsPromises().writeFile(path, data, opts);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+}
+
+export function writeFileSync(
+  path: string,
+  data: string | Uint8Array,
+  options?: WriteFileOptions,
+): void {
+  options?.signal?.throwIfAborted();
+  if (options === undefined) {
+    getNodeFs().writeFileSync(path, data);
+    return;
+  }
+  const mode = options.mode;
+  if (
+    options.append === true &&
+    options.create === undefined &&
+    options.createNew === undefined &&
+    mode === undefined
+  ) {
+    getNodeFs().writeFileSync(path, data, APPEND_FILE_OPTIONS);
+    return;
+  }
+  if (
+    IS_WINDOWS &&
+    options.create === false &&
+    options.createNew !== true &&
+    options.append !== true
+  ) {
+    writeExistingFileTruncatedSync(path, data);
+    return;
+  }
+  const flag = writeOptionsToFlags(options) as string;
+  getNodeFs().writeFileSync(
+    path,
+    data,
+    mode !== undefined ? { flag, mode } : { flag },
+  );
+}
+
+export function openFd(
   path: string,
   options?: OpenOptions,
-): Promise<FsFile> {
-  return new Promise<FsFile>((resolve, reject) => {
-    getNodeFs().open(
+): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    let truncateAfterOpen: boolean;
+    let flags: number;
+    let fs: typeof import("node:fs");
+    try {
+      truncateAfterOpen = needsWinTruncate(options);
+      fs = getNodeFs();
+      flags = openOptionsToFlags(options, !truncateAfterOpen);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const closeAndReject = (fd: number, err: unknown) => {
+      try {
+        fs.close(fd, () => reject(err));
+      } catch {
+        reject(err);
+      }
+    };
+    fs.open(
       path,
-      openOptionsToFlags(options),
+      flags,
       options?.mode,
       (err, fd) => {
-        if (err) reject(err);
-        else resolve(new FsFile(fd));
+        if (err) {
+          reject(err);
+          return;
+        }
+        if (!truncateAfterOpen) {
+          resolve(fd);
+          return;
+        }
+        try {
+          fs.ftruncate(fd, 0, (truncErr) => {
+            if (truncErr) {
+              closeAndReject(fd, truncErr);
+            } else {
+              resolve(fd);
+            }
+          });
+        } catch (truncErr) {
+          closeAndReject(fd, truncErr);
+        }
       },
     );
   });
 }
 
-export function openFileSync(path: string, options?: OpenOptions): FsFile {
-  const fd = getNodeFs().openSync(
+export function openFdSync(path: string, options?: OpenOptions): number {
+  const truncateAfterOpen = needsWinTruncate(options);
+  const fs = getNodeFs();
+  const fd = fs.openSync(
     path,
-    openOptionsToFlags(options),
+    openOptionsToFlags(options, !truncateAfterOpen),
     options?.mode,
   );
-  return new FsFile(fd);
+  if (truncateAfterOpen) {
+    try {
+      fs.ftruncateSync(fd, 0);
+    } catch (err) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+  return fd;
+}
+
+export function openFile(
+  path: string,
+  options?: OpenOptions,
+): Promise<FsFile> {
+  return openFd(path, options).then((fd) => new FsFile(fd));
+}
+
+export function openFileSync(path: string, options?: OpenOptions): FsFile {
+  return new FsFile(openFdSync(path, options));
 }
 
 export function closeFileAsync(file: FsFile): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    getNodeFs().close(file._fd, (err) => {
-      if (err) reject(err);
-      else resolve();
-    });
-  });
+  return file._closeAsync();
 }
 
 export function createFile(path: string): Promise<FsFile> {
@@ -720,19 +1006,111 @@ function toUint8Array(buf: Uint8Array): Uint8Array {
   return new Uint8Array(buf);
 }
 
-function openOptionsToFlags(options?: OpenOptions): number {
+async function writeExistingFileTruncated(
+  path: string,
+  data: string | Uint8Array,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  const bytes = typeof data === "string" ? textEncoder.encode(data) : data;
+  const fd = await openFd(path, { write: true });
+  const file = new FsFile(fd);
+  try {
+    signal?.throwIfAborted();
+    await ftruncateFd(fd);
+    signal?.throwIfAborted();
+    let offset = 0;
+    while (offset < bytes.length) {
+      signal?.throwIfAborted();
+      const written = await file.write(
+        offset === 0 ? bytes : bytes.subarray(offset),
+      );
+      if (written === 0) {
+        throw new Error("Write returned 0 bytes.");
+      }
+      offset += written;
+    }
+  } catch (err) {
+    try {
+      await file._closeAsync();
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+  await file._closeAsync();
+}
+
+function writeExistingFileTruncatedSync(
+  path: string,
+  data: string | Uint8Array,
+): void {
+  const bytes = typeof data === "string" ? textEncoder.encode(data) : data;
+  const fd = openFdSync(path, { write: true, truncate: true });
+  const fs = getNodeFs();
+  try {
+    let offset = 0;
+    while (offset < bytes.length) {
+      const written = fs.writeSync(fd, bytes, offset, bytes.length - offset);
+      if (written === 0) {
+        throw new Error("Write returned 0 bytes.");
+      }
+      offset += written;
+    }
+  } catch (err) {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+  fs.closeSync(fd);
+}
+
+function ftruncateFd(fd: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    getNodeFs().ftruncate(fd, 0, (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+// libuv on Windows rejects O_TRUNC without O_CREAT with EINVAL, so open and ftruncate instead
+function needsWinTruncate(options?: OpenOptions): boolean {
+  return IS_WINDOWS && options?.truncate === true && !options.create &&
+    !options.createNew;
+}
+
+function openOptionsToFlags(
+  options?: OpenOptions,
+  includeTrunc = true,
+): number {
   const C = getNodeFs().constants;
   if (!options) return C.O_RDONLY;
   const { read, write, append, truncate, create, createNew } = options;
-  // createNew / create / append imply write unless read was explicitly requested too
-  const needsWrite = write || append || create || createNew;
+  // createNew / create / append / truncate imply write access (O_RDWR when read is also set)
+  const needsWrite = write || append || truncate || create || createNew;
   let flags: number;
   if (read && needsWrite) flags = C.O_RDWR;
   else if (needsWrite) flags = C.O_WRONLY;
   else flags = C.O_RDONLY;
   if (append) flags |= C.O_APPEND;
-  if (truncate) flags |= C.O_TRUNC;
+  if (truncate && includeTrunc) flags |= C.O_TRUNC;
   if (createNew) flags |= C.O_CREAT | C.O_EXCL;
   else if (create) flags |= C.O_CREAT;
   return flags;
+}
+
+function writeOptionsToFlags(options: WriteFileOptions): number | string {
+  const append = options.append === true;
+  if (options.createNew === true) {
+    return append ? "ax" : "wx";
+  }
+  if (options.create === false) {
+    const C = getNodeFs().constants;
+    return C.O_WRONLY | (append ? C.O_APPEND : C.O_TRUNC);
+  }
+  return append ? "a" : "w";
 }

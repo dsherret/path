@@ -527,9 +527,13 @@ export class Path {
   ): CreateSymlinkOpts {
     if (opts?.kind == null) {
       if (typeof target === "string") {
+        const fromPath = this.resolve();
+        const targetPath = target.length === 0 || isAbsolute(target)
+          ? new Path(target)
+          : (fromPath.parent()?.resolve(target) ?? new Path(target));
         return {
-          fromPath: this.resolve(),
-          targetPath: ensurePath(target),
+          fromPath,
+          targetPath,
           text: target,
           type: opts?.type,
         };
@@ -1172,9 +1176,11 @@ export class Path {
     destinationDirPath: PathLike,
     options?: { overwrite?: boolean },
   ): Promise<Path> {
-    const destinationPath = ensurePath(destinationDirPath)
-      .join(this.basename());
-    return this.copy(destinationPath, options);
+    try {
+      return this.copy(this.#targetInDir(destinationDirPath), options);
+    } catch (err) {
+      return Promise.reject(err);
+    }
   }
 
   /**
@@ -1185,9 +1191,7 @@ export class Path {
     destinationDirPath: PathLike,
     options?: { overwrite?: boolean },
   ): Path {
-    const destinationPath = ensurePath(destinationDirPath)
-      .join(this.basename());
-    return this.copySync(destinationPath, options);
+    return this.copySync(this.#targetInDir(destinationDirPath), options);
   }
 
   /**
@@ -1215,9 +1219,11 @@ export class Path {
    * @returns The destination path.
    */
   copyFileToDir(destinationDirPath: PathLike): Promise<Path> {
-    const destinationPath = ensurePath(destinationDirPath)
-      .join(this.basename());
-    return this.copyFile(destinationPath);
+    try {
+      return this.copyFile(this.#targetInDir(destinationDirPath));
+    } catch (err) {
+      return Promise.reject(err);
+    }
   }
 
   /**
@@ -1225,9 +1231,7 @@ export class Path {
    * @returns The destination path.
    */
   copyFileToDirSync(destinationDirPath: PathLike): Path {
-    const destinationPath = ensurePath(destinationDirPath)
-      .join(this.basename());
-    return this.copyFileSync(destinationPath);
+    return this.copyFileSync(this.#targetInDir(destinationDirPath));
   }
 
   /**
@@ -1255,9 +1259,11 @@ export class Path {
    * @returns The destination path.
    */
   renameToDir(destinationDirPath: PathLike): Promise<Path> {
-    const destinationPath = ensurePath(destinationDirPath)
-      .join(this.basename());
-    return this.rename(destinationPath);
+    try {
+      return this.rename(this.#targetInDir(destinationDirPath));
+    } catch (err) {
+      return Promise.reject(err);
+    }
   }
 
   /**
@@ -1265,9 +1271,7 @@ export class Path {
    * @returns The destination path.
    */
   renameToDirSync(destinationDirPath: PathLike): Path {
-    const destinationPath = ensurePath(destinationDirPath)
-      .join(this.basename());
-    return this.renameSync(destinationPath);
+    return this.renameSync(this.#targetInDir(destinationDirPath));
   }
 
   /** Opens the file and pipes it to the writable stream. */
@@ -1287,6 +1291,16 @@ export class Path {
       }
     }
     return this;
+  }
+
+  #targetInDir(destinationDirPath: PathLike): Path {
+    const resolved = this.resolve();
+    if (resolved.parent() == null) {
+      throw new Error(
+        `Cannot get a file or directory name for root path '${this.#path}'.`,
+      );
+    }
+    return ensurePath(destinationDirPath).join(resolved.basename());
   }
 
   static #fromResolved(path: string): Path {
@@ -1382,7 +1396,7 @@ export class FsFileWrapper extends _fs.FsFile {
 async function createSymlink(opts: CreateSymlinkOpts) {
   let kind = opts.type;
   if (kind == null && _fs.isWindows()) {
-    const info = await opts.targetPath.lstat();
+    const info = await opts.targetPath.stat();
     if (info?.isDirectory()) {
       kind = "dir";
     } else if (info?.isFile()) {
@@ -1414,7 +1428,7 @@ interface CreateSymlinkOpts {
 function createSymlinkSync(opts: CreateSymlinkOpts) {
   let kind = opts.type;
   if (kind == null && _fs.isWindows()) {
-    const info = opts.targetPath.lstatSync();
+    const info = opts.targetPath.statSync();
     if (info?.isDirectory()) {
       kind = "dir";
     } else if (info?.isFile()) {

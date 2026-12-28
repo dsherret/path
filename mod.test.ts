@@ -1203,6 +1203,31 @@ test("write", async () => {
     assertEquals(file1.readTextSync(), "bytes1");
     file1.writeSync(new TextEncoder().encode("bytes2"), { create: false });
     assertEquals(file1.readTextSync(), "bytes2");
+    await file1.write("", { create: false });
+    assertEquals(file1.readTextSync(), "");
+    file1.writeSync("nonempty", { create: false });
+    file1.writeSync("", { create: false });
+    assertEquals(file1.readTextSync(), "");
+    await file1.write("restored", { create: false });
+    assertEquals(file1.readTextSync(), "restored");
+    const liveCreateFalseController = new AbortController();
+    await file1.write("live", {
+      create: false,
+      signal: liveCreateFalseController.signal,
+    });
+    assertEquals(file1.readTextSync(), "live");
+    const abortedCreateFalseController = new AbortController();
+    abortedCreateFalseController.abort(new Error("aborted-create-false"));
+    await assertRejects(
+      () =>
+        file1.write("nope", {
+          create: false,
+          signal: abortedCreateFalseController.signal,
+        }),
+      Error,
+      "aborted-create-false",
+    );
+    assertEquals(file1.readTextSync(), "live");
 
     // createNew fails if the file already exists
     await assertRejects(() => file1.write("x", { createNew: true }), Error);
@@ -1334,12 +1359,26 @@ test("open", async () => {
     file.close();
     assertEquals(path.readTextSync(), "12xt3");
 
-    // truncate alone implies write access
+    // truncate alone implies write access and actually shrinks existing content
     const truncFile = path.openSync({ truncate: true });
-    truncFile.writeAllSync("fresh");
+    truncFile.writeAllSync("hi");
     await truncFile.writeAll(new TextEncoder().encode("!"));
     truncFile.close();
-    assertEquals(path.readTextSync(), "fresh!");
+    assertEquals(path.readTextSync(), "hi!");
+
+    const truncAsync = await path.open({ truncate: true });
+    await truncAsync.writeAll("ok");
+    truncAsync.close();
+    assertEquals(path.readTextSync(), "ok");
+
+    const truncEmpty = await path.open({ truncate: true });
+    truncEmpty.close();
+    assertEquals(path.readTextSync(), "");
+
+    const truncMissing = new Path("missing-truncate.txt");
+    await assertRejects(() => truncMissing.open({ truncate: true }), Error);
+    assertThrows(() => truncMissing.openSync({ truncate: true }), Error);
+    assert(!truncMissing.existsSync());
   });
 });
 

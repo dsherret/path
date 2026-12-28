@@ -593,6 +593,14 @@ export function writeFile(
     ) {
       return getNodeFsPromises().writeFile(path, data, APPEND_FILE_OPTIONS);
     }
+    if (
+      IS_WINDOWS &&
+      options.create === false &&
+      options.createNew !== true &&
+      options.append !== true
+    ) {
+      return writeExistingFileTruncated(path, data, signal);
+    }
     const flag = writeOptionsToFlags(options);
     const opts: {
       flag: number | string;
@@ -627,6 +635,15 @@ export function writeFileSync(
     getNodeFs().writeFileSync(path, data, APPEND_FILE_OPTIONS);
     return;
   }
+  if (
+    IS_WINDOWS &&
+    options.create === false &&
+    options.createNew !== true &&
+    options.append !== true
+  ) {
+    writeExistingFileTruncatedSync(path, data);
+    return;
+  }
   const flag = writeOptionsToFlags(options) as string;
   getNodeFs().writeFileSync(
     path,
@@ -640,24 +657,74 @@ export function openFd(
   options?: OpenOptions,
 ): Promise<number> {
   return new Promise<number>((resolve, reject) => {
-    getNodeFs().open(
+    let truncateAfterOpen: boolean;
+    let flags: number;
+    let fs: typeof import("node:fs");
+    try {
+      truncateAfterOpen = needsWinTruncate(options);
+      fs = getNodeFs();
+      flags = openOptionsToFlags(options, !truncateAfterOpen);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const closeAndReject = (fd: number, err: unknown) => {
+      try {
+        fs.close(fd, () => reject(err));
+      } catch {
+        reject(err);
+      }
+    };
+    fs.open(
       path,
-      openOptionsToFlags(options),
+      flags,
       options?.mode,
       (err, fd) => {
-        if (err) reject(err);
-        else resolve(fd);
+        if (err) {
+          reject(err);
+          return;
+        }
+        if (!truncateAfterOpen) {
+          resolve(fd);
+          return;
+        }
+        try {
+          fs.ftruncate(fd, 0, (truncErr) => {
+            if (truncErr) {
+              closeAndReject(fd, truncErr);
+            } else {
+              resolve(fd);
+            }
+          });
+        } catch (truncErr) {
+          closeAndReject(fd, truncErr);
+        }
       },
     );
   });
 }
 
 export function openFdSync(path: string, options?: OpenOptions): number {
-  return getNodeFs().openSync(
+  const truncateAfterOpen = needsWinTruncate(options);
+  const fs = getNodeFs();
+  const fd = fs.openSync(
     path,
-    openOptionsToFlags(options),
+    openOptionsToFlags(options, !truncateAfterOpen),
     options?.mode,
   );
+  if (truncateAfterOpen) {
+    try {
+      fs.ftruncateSync(fd, 0);
+    } catch (err) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+  return fd;
 }
 
 export function openFile(
@@ -939,18 +1006,98 @@ function toUint8Array(buf: Uint8Array): Uint8Array {
   return new Uint8Array(buf);
 }
 
-function openOptionsToFlags(options?: OpenOptions): number {
+async function writeExistingFileTruncated(
+  path: string,
+  data: string | Uint8Array,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  const bytes = typeof data === "string" ? textEncoder.encode(data) : data;
+  const fd = await openFd(path, { write: true });
+  const file = new FsFile(fd);
+  try {
+    signal?.throwIfAborted();
+    await ftruncateFd(fd);
+    signal?.throwIfAborted();
+    let offset = 0;
+    while (offset < bytes.length) {
+      signal?.throwIfAborted();
+      const written = await file.write(
+        offset === 0 ? bytes : bytes.subarray(offset),
+      );
+      if (written === 0) {
+        throw new Error("Write returned 0 bytes.");
+      }
+      offset += written;
+    }
+  } catch (err) {
+    try {
+      await file._closeAsync();
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+  await file._closeAsync();
+}
+
+function writeExistingFileTruncatedSync(
+  path: string,
+  data: string | Uint8Array,
+): void {
+  const bytes = typeof data === "string" ? textEncoder.encode(data) : data;
+  const fd = openFdSync(path, { write: true, truncate: true });
+  const fs = getNodeFs();
+  try {
+    let offset = 0;
+    while (offset < bytes.length) {
+      const written = fs.writeSync(fd, bytes, offset, bytes.length - offset);
+      if (written === 0) {
+        throw new Error("Write returned 0 bytes.");
+      }
+      offset += written;
+    }
+  } catch (err) {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+  fs.closeSync(fd);
+}
+
+function ftruncateFd(fd: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    getNodeFs().ftruncate(fd, 0, (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+// libuv on Windows rejects O_TRUNC without O_CREAT with EINVAL, so open and ftruncate instead
+function needsWinTruncate(options?: OpenOptions): boolean {
+  return IS_WINDOWS && options?.truncate === true && !options.create &&
+    !options.createNew;
+}
+
+function openOptionsToFlags(
+  options?: OpenOptions,
+  includeTrunc = true,
+): number {
   const C = getNodeFs().constants;
   if (!options) return C.O_RDONLY;
   const { read, write, append, truncate, create, createNew } = options;
-  // createNew / create / append / truncate imply write unless read was explicitly requested too
+  // createNew / create / append / truncate imply write access (O_RDWR when read is also set)
   const needsWrite = write || append || truncate || create || createNew;
   let flags: number;
   if (read && needsWrite) flags = C.O_RDWR;
   else if (needsWrite) flags = C.O_WRONLY;
   else flags = C.O_RDONLY;
   if (append) flags |= C.O_APPEND;
-  if (truncate) flags |= C.O_TRUNC;
+  if (truncate && includeTrunc) flags |= C.O_TRUNC;
   if (createNew) flags |= C.O_CREAT | C.O_EXCL;
   else if (create) flags |= C.O_CREAT;
   return flags;
